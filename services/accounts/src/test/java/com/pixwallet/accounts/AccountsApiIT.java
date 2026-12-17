@@ -179,7 +179,7 @@ class AccountsApiIT extends AbstractAccountsIT {
 
     @Test
     void createMerchant() throws Exception {
-        String body = "{\"holderName\":\"Padaria Pão Bom\",\"type\":\"MERCHANT\",\"cnpj\":\"11.222.333/0001-81\"}";
+        String body = "{\"holderName\":\"Padaria PÃ£o Bom\",\"type\":\"MERCHANT\",\"cnpj\":\"11.222.333/0001-81\"}";
         Res r = call("POST", "/accounts", body);
         assertThat(r.status()).isEqualTo(201);
         assertThat(r.body().get("type").asString()).isEqualTo("MERCHANT");
@@ -248,5 +248,42 @@ class AccountsApiIT extends AbstractAccountsIT {
         assertThat(cpfKey.status()).isEqualTo(422);
         assertThat(cpfKey.body().get("code").asString()).isEqualTo("CPF_KEY_NOT_ALLOWED");
         assertThat(key(m, "EMAIL", "loja@sol.com").status()).isEqualTo(201);
+    }
+
+    Res raw(String method, String path, String json, String contentType) throws Exception {
+        var b = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path));
+        if (contentType != null) b.header("Content-Type", contentType);
+        b.method(method, json == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(json));
+        var r = HttpClient.newHttpClient().send(b.build(), HttpResponse.BodyHandlers.ofString());
+        return new Res(r.statusCode(), mapper.readTree(r.body()));
+    }
+
+    void assertError(Res r, int status, String code) {
+        assertThat(r.status()).isEqualTo(status);
+        assertThat(r.body().get("code").asString()).isEqualTo(code);
+    }
+
+    @Test
+    void malformedInputIsAlways4xxWithCode() throws Exception {
+        assertError(raw("POST", "/accounts", null, "application/json"), 400, "INVALID_REQUEST");
+        assertError(call("POST", "/accounts", "{\"holderName\":\"X\",\"cpf\":52998224725}"), 400, "INVALID_REQUEST");
+        assertError(call("POST", "/accounts", "{\"holderName\":\"X\",\"type\":{},\"cpf\":\"" + cpf() + "\"}"), 400, "INVALID_REQUEST");
+        assertThat(call("POST", "/accounts", "{\"holderName\":\"Null Type\",\"type\":null,\"cpf\":\"" + cpf() + "\"}")
+                .body().get("type").asString()).isEqualTo("PERSON");
+        assertError(call("GET", "/accounts?limit=", null), 400, "INVALID_REQUEST");
+        assertError(call("POST", "/accounts", "{\"holderName\":\"A\\u0000B\",\"cpf\":\"" + cpf() + "\"}"), 400, "INVALID_REQUEST");
+        String a = newAccount("Ctl Key", cpf());
+        assertError(key(a, "EMAIL", "a\\u0000b@mail.com"), 400, "INVALID_KEY");
+        assertError(call("GET", "/accounts/not-a-uuid", null), 400, "INVALID_REQUEST");
+        assertError(call("DELETE", "/accounts", null), 405, "METHOD_NOT_ALLOWED");
+        assertError(raw("POST", "/accounts", "x", "text/plain"), 415, "UNSUPPORTED_MEDIA_TYPE");
+    }
+
+    @Test
+    void blankUnusedDocumentFieldIsIgnored() throws Exception {
+        Res p = call("POST", "/accounts", "{\"holderName\":\"Blank Cnpj\",\"cpf\":\"" + cpf() + "\",\"cnpj\":\"\"}");
+        assertThat(p.status()).isEqualTo(201);
+        Res m = call("POST", "/accounts", "{\"holderName\":\"Blank Cpf\",\"type\":\"MERCHANT\",\"cpf\":\"\",\"cnpj\":\"" + cnpj() + "\"}");
+        assertThat(m.status()).isEqualTo(201);
     }
 }

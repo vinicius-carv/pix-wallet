@@ -30,8 +30,12 @@ public class AccountService {
     private static final int MAX_NAME = 120;
 
     public Account create(String holderName, String type, String cpf, String cnpj) {
-        if (holderName == null || holderName.isBlank() || holderName.trim().length() > MAX_NAME)
+        if (holderName == null || holderName.isBlank() || holderName.trim().length() > MAX_NAME
+                || holderName.chars().anyMatch(Character::isISOControl))
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_REQUEST", "holderName is required (max " + MAX_NAME + " chars)");
+        // the thin client may send empty strings for unused fields
+        if (cpf != null && cpf.isBlank()) cpf = null;
+        if (cnpj != null && cnpj.isBlank()) cnpj = null;
         String t = type == null ? "PERSON" : type;
         if (!t.equals("PERSON") && !t.equals("MERCHANT"))
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_REQUEST", "type must be PERSON or MERCHANT");
