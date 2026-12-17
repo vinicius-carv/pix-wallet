@@ -1,11 +1,14 @@
 import { useState } from 'react'
 import { createCharge, type Charge } from '../api'
 import { useSubmission } from '../idempotency'
-import { errorText } from '../messages'
+import { errorText, needsEdit, RETRY_HINT } from '../messages'
 import { toCents } from '../money'
 
-// Typed text becomes a number only to fit the request field; non-numeric goes as null, empty is omitted.
-const typedNumber = (s: string) => (s.trim() === '' ? undefined : /^-?\d+$/.test(s.trim()) ? Number(s) : null)
+// Empty is omitted; a plain integer is sent as a number; anything else is sent as typed so the backend rejects it.
+const typedNumber = (s: string) => {
+  const t = s.trim()
+  return t === '' ? undefined : /^-?\d+$/.test(t) && Number.isSafeInteger(Number(t)) ? Number(t) : t
+}
 
 export function ChargeForm({ merchantAccountId, onCreated }: { merchantAccountId: string; onCreated?: () => void }) {
   const sub = useSubmission()
@@ -13,7 +16,7 @@ export function ChargeForm({ merchantAccountId, onCreated }: { merchantAccountId
   const [description, setDescription] = useState('')
   const [expiry, setExpiry] = useState('')
   const [charge, setCharge] = useState<Charge | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<unknown>(null)
   const [pending, setPending] = useState(false)
   const [copied, setCopied] = useState<string | null>(null)
 
@@ -28,7 +31,7 @@ export function ChargeForm({ merchantAccountId, onCreated }: { merchantAccountId
       sub.reset()
       onCreated?.()
     } catch (err) {
-      setError(errorText(err)) // submitting again reuses the key until a field is edited
+      setError(err) // submitting again reuses the key until a field is edited
     } finally {
       setPending(false)
     }
@@ -47,7 +50,8 @@ export function ChargeForm({ merchantAccountId, onCreated }: { merchantAccountId
         <label>Validade (minutos) <input value={expiry} onChange={edit(setExpiry)} /></label>
         <button type="submit" disabled={pending}>Criar cobrança</button>
       </form>
-      {error && <p role="alert" className="error">{error}</p>}
+      {error != null && <p role="alert" className="error">{errorText(error)}</p>}
+      {needsEdit(error) && <p>{RETRY_HINT}</p>}
       {charge && (
         <div>
           <img alt="QR Code" src={`/api/payments/charges/${charge.chargeId}/qr.png`} width={200} height={200} />

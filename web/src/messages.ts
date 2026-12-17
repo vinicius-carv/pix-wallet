@@ -26,4 +26,8 @@ const STATUSES: Record<string, string> = {
   EXPIRED: 'Expirada',
 }
 
+export const RETRY_HINT = 'Edite os dados para tentar novamente'
+// A 4xx is stored under the Idempotency-Key and replayed on retry, so only an edit helps.
+export const needsEdit = (e: unknown) => e instanceof ApiError && e.status < 500
+
 export const statusLabel = (s: string) => STATUSES[s] ?? s

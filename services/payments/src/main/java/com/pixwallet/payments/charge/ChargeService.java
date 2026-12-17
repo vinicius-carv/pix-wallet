@@ -10,6 +10,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
@@ -84,7 +85,7 @@ public class ChargeService {
             // DB keeps microseconds: the stored 201 must equal what GET returns later
             Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
             Instant expiresAt = now.plus(Duration.ofMinutes(expiresIn));
-            String brCode = BrCode.encode(id, amount, account.get().holderName(), CITY);
+            String brCode = BrCode.encode(id, amount, Objects.toString(account.get().holderName(), ""), CITY);
             StoredResponse created = new StoredResponse(201, view(new Charge(id, merchant, amount, text,
                     ChargeStatus.PENDING, expiresAt, brCode, null, null, 0, now)));
             tx.executeWithoutResult(s -> {

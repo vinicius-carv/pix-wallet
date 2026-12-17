@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { ApiError, type Accepted } from '../api'
 import { useSubmission } from '../idempotency'
-import { errorText } from '../messages'
+import { errorText, needsEdit } from '../messages'
 
 /** Runs a money-moving call with one Idempotency-Key per submission; any edit starts a new submission. */
 export function useSend(run: (key: string) => Promise<Accepted>) {
@@ -28,6 +28,7 @@ export function useSend(run: (key: string) => Promise<Accepted>) {
   return {
     pending, transferId, send,
     error: error ? errorText(error) : null,
+    needsEdit: needsEdit(error),
     canRetry: !!error && (!(error instanceof ApiError) || error.status >= 500),
     edited: () => { if (pending) return; sub.reset(); setError(null) },
   }

@@ -11,7 +11,7 @@ export type Transfer = {
   payerAccountId: string; payeeAccountId: string; chargeId: string | null; failureReason: string | null; createdAt: string
 }
 export type Charge = {
-  chargeId: string; merchantAccountId: string; amountCents: number; description: string; status: string
+  chargeId: string; merchantAccountId: string; amountCents: number; description: string | null; status: string
   expiresAt: string; refundedCents: number; refundableCents: number; brCode: string; paidByAccountId: string | null
 }
 export type Accepted = { transferId: string; status: string; chargeId?: string }
@@ -56,8 +56,8 @@ export const getTransfer = (id: string) => call<Transfer>('payments', `/transfer
 export const listTransfers = (accountId: string, before?: string) =>
   call<Transfer[] | null>('payments', `/transfers?accountId=${accountId}&limit=20${before ? `&before=${before}` : ''}`).then((r) => r ?? [])
 
-// Numeric fields are sent as typed; text that is not a number goes as null and the backend answers.
-export const createCharge = (merchantAccountId: string, amountCents: number | null, description: string, expiresInMinutes: number | null | undefined, key: string) =>
+// Fields are sent as typed; the backend validates (and rejects) whatever does not parse.
+export const createCharge = (merchantAccountId: string, amountCents: number | null, description: string, expiresInMinutes: number | string | undefined, key: string) =>
   post<Charge>('payments', '/charges', { merchantAccountId, amountCents, description, expiresInMinutes }, key)
 export const listCharges = (merchantAccountId: string) =>
   call<Charge[] | null>('payments', `/charges?merchantAccountId=${merchantAccountId}`).then((r) => r ?? [])

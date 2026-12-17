@@ -30,6 +30,7 @@ public class SagaSideEffects {
         this.outbox = outbox;
     }
 
+    // Global lock order: transfer -> night_limit_usage -> charge (start transactions lock a charge only while it is PENDING).
     public void onTerminal(Transfer t) {
         boolean completed = t.status() == TransferStatus.COMPLETED;
         if (!completed && t.limitWindow() != null) {

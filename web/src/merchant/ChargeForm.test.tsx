@@ -36,6 +36,14 @@ describe('ChargeForm', () => {
     expect(bodyOf(calls[0]).expiresInMinutes).toBe(99999)
   })
 
+  it('sends untypeable expiry text as typed and shows the 400', async () => {
+    const calls = mockFetch(() => json(400, { code: 'INVALID_EXPIRY', message: 'Validade inválida no servidor' }))
+    await fill('5', '30 min')
+    expect(await screen.findByText('Validade inválida no servidor')).toBeInTheDocument()
+    expect(screen.getByText('Edite os dados para tentar novamente')).toBeInTheDocument()
+    expect(bodyOf(calls[0]).expiresInMinutes).toBe('30 min')
+  })
+
   it('copies the code', async () => {
     mockFetch(() => json(201, charge))
     const user = await fill('5', '')

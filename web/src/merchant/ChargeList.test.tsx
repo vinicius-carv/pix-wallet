@@ -54,4 +54,21 @@ describe('ChargeList', () => {
     await userEvent.click(await screen.findByRole('button', { name: 'Devolver' }))
     expect(await screen.findByText('Devolução maior que o valor pago')).toBeInTheDocument()
   })
+
+  it('keeps the same key when a poll lowers refundableCents after a lost response', async () => {
+    let polls = 0
+    const calls = mockFetch((_u, init) => {
+      if (init?.method === 'POST') return calls.filter((x) => x.init?.method === 'POST').length === 1 ? Promise.reject(new TypeError('network')) : json(202, { transferId: 't', status: 'POST_REQUESTED' })
+      return json(200, [c('c', 'PAID', polls++ === 0 ? 750 : 500)])
+    })
+    render(<ChargeList merchantAccountId="m" />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Devolver' }))
+    await screen.findByRole('alert')
+    await vi.waitFor(() => expect(polls).toBeGreaterThan(1), { timeout: 4000 })
+    expect(screen.getByLabelText('Valor a devolver')).toHaveValue('7,50')
+    await userEvent.click(screen.getByRole('button', { name: 'Devolver' }))
+    await vi.waitFor(() => expect(calls.filter((x) => x.init?.method === 'POST')).toHaveLength(2))
+    const posts = calls.filter((x) => x.init?.method === 'POST')
+    expect(headerOf(posts[1], 'Idempotency-Key')).toBe(headerOf(posts[0], 'Idempotency-Key'))
+  })
 })
