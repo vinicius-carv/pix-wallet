@@ -199,6 +199,22 @@ class TransferApiIT extends AbstractPaymentsIT {
     }
 
     @Test
+    void unrecognised4xxIs503AndRetryable() {
+        UUID payer = UUID.randomUUID(), payee = UUID.randomUUID();
+        String pix = pixKey(), k = key();
+        // e.g. a wrong base URL: a route 404 with no error code says nothing about the key
+        ACCOUNTS.stubFor(get(urlPathEqualTo(path(pix))).willReturn(aResponse().withStatus(404)));
+
+        var down = post("/transfers", k, body(payer, pix, 500));
+        assertThat(down.status()).isEqualTo(503);
+        assertThat(down.body().path("code").asString()).isEqualTo("ACCOUNTS_UNAVAILABLE");
+
+        stubKey(pix, payee);
+        assertThat(post("/transfers", k, body(payer, pix, 500)).status()).isEqualTo(202);
+        assertThat(transfersFor(payer)).isEqualTo(1);
+    }
+
+    @Test
     void missingIdempotencyKey() {
         UUID payer = UUID.randomUUID();
         String pix = pixKey();
