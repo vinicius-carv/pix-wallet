@@ -13,3 +13,12 @@ jobs:
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v4
       - run: ./gradlew build
+  links:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: lycheeverse/lychee-action@v2
+        with:
+          # relative links only: the docs must not depend on the network
+          args: --offline --no-progress '*.md' 'docs/**/*.md'
+          fail: true
