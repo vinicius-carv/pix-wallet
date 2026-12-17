@@ -4,7 +4,6 @@ import { ApiError } from './api'
 const CODES: Record<string, string> = {
   INSUFFICIENT_FUNDS: 'Saldo insuficiente',
   REJECTED_FUNDS: 'Saldo insuficiente',
-  NIGHT_LIMIT_EXCEEDED: 'Limite noturno de R$ 1.000,00 atingido',
   CHARGE_NOT_PAYABLE: 'Cobrança não está mais disponível para pagamento',
   INVALID_BR_CODE: 'Código PIX inválido',
   CHARGE_NOT_REFUNDABLE: 'Cobrança não pode ser devolvida',

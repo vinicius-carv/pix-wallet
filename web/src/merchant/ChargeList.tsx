@@ -29,12 +29,13 @@ function Refund({ charge, onDone }: { charge: Charge; onDone: () => void }) {
 export function ChargeList({ merchantAccountId, refresh = 0 }: { merchantAccountId: string; refresh?: number }) {
   const [items, setItems] = useState<Charge[] | null>(null)
   const [tick, setTick] = useState(0)
+  const [reconnecting, setReconnecting] = useState(false)
 
   useEffect(() => {
     let stopped = false
     let timer: ReturnType<typeof setTimeout> | undefined
     const poll = async () => {
-      try { const next = await listCharges(merchantAccountId); if (!stopped) setItems(next) } catch { /* keep the last list, try again */ }
+      try { const next = await listCharges(merchantAccountId); if (!stopped) { setItems(next); setReconnecting(false) } } catch { if (!stopped) setReconnecting(true) } // keep the last list, try again
       if (!stopped) timer = setTimeout(poll, 2000)
     }
     poll()
@@ -44,6 +45,7 @@ export function ChargeList({ merchantAccountId, refresh = 0 }: { merchantAccount
   return (
     <section>
       <h3>Cobranças</h3>
+      {reconnecting && <p>Reconectando…</p>}
       {items?.length === 0 && <p>Nenhuma cobrança</p>}
       <ul>
         {items?.map((c) => (

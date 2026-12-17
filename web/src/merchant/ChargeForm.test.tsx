@@ -42,5 +42,14 @@ describe('ChargeForm', () => {
     const spy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
     await user.click(await screen.findByRole('button', { name: 'Copiar' }))
     expect(spy).toHaveBeenCalledWith('000201BRCODE')
+    expect(await screen.findByText('Copiado')).toBeInTheDocument()
+  })
+
+  it('reports a clipboard failure', async () => {
+    mockFetch(() => json(201, charge))
+    const user = await fill('5', '')
+    vi.spyOn(navigator.clipboard, 'writeText').mockRejectedValue(new Error('denied'))
+    await user.click(await screen.findByRole('button', { name: 'Copiar' }))
+    expect(await screen.findByText('Não foi possível copiar')).toBeInTheDocument()
   })
 })

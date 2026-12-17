@@ -15,6 +15,7 @@ export function ChargeForm({ merchantAccountId, onCreated }: { merchantAccountId
   const [charge, setCharge] = useState<Charge | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
+  const [copied, setCopied] = useState<string | null>(null)
 
   const edit = (set: (v: string) => void) => (e: React.ChangeEvent<HTMLInputElement>) => { set(e.target.value); sub.reset(); setError(null) }
 
@@ -33,6 +34,10 @@ export function ChargeForm({ merchantAccountId, onCreated }: { merchantAccountId
     }
   }
 
+  async function copy(text: string) {
+    try { await navigator.clipboard.writeText(text); setCopied('Copiado') } catch { setCopied('Não foi possível copiar') }
+  }
+
   return (
     <section>
       <form onSubmit={submit}>
@@ -48,7 +53,8 @@ export function ChargeForm({ merchantAccountId, onCreated }: { merchantAccountId
           <img alt="QR Code" src={`/api/payments/charges/${charge.chargeId}/qr.png`} width={200} height={200} />
           <p>Copia e cola:</p>
           <code>{charge.brCode}</code>
-          <button type="button" onClick={() => navigator.clipboard.writeText(charge.brCode)}>Copiar</button>
+          <button type="button" onClick={() => copy(charge.brCode)}>Copiar</button>
+          {copied && <span role="status">{copied}</span>}
         </div>
       )}
     </section>

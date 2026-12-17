@@ -45,10 +45,10 @@ describe('TransferForm', () => {
     expect(headerOf(posts[1], "Idempotency-Key")).toBe(headerOf(posts[0], 'Idempotency-Key'))
   })
 
-  it('maps NIGHT_LIMIT_EXCEEDED to pt-BR', async () => {
-    mockFetch(() => json(422, { code: 'NIGHT_LIMIT_EXCEEDED', message: 'x' }))
+  it('shows the backend message for NIGHT_LIMIT_EXCEEDED', async () => {
+    mockFetch(() => json(422, { code: 'NIGHT_LIMIT_EXCEEDED', message: 'Limite noturno atingido (servidor)' }))
     await fill('5000')
-    expect(await screen.findByText('Limite noturno de R$ 1.000,00 atingido')).toBeInTheDocument()
+    expect(await screen.findByText('Limite noturno atingido (servidor)')).toBeInTheDocument()
   })
 })
 

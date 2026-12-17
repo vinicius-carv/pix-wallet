@@ -1,6 +1,7 @@
 import { render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { ChargeList } from './ChargeList'
-import { json, mockFetch } from '../testUtils'
+import { headerOf, json, mockFetch } from '../testUtils'
 
 const c = (id: string, status: string, refundableCents: number, refundedCents = 0) => ({
   chargeId: id, merchantAccountId: 'm', amountCents: 1000, description: `d-${id}`, status, expiresAt: 'x',
@@ -23,5 +24,34 @@ describe('ChargeList', () => {
     mockFetch(() => Promise.resolve(new Response('', { status: 200 })))
     render(<ChargeList merchantAccountId="m" />)
     expect(await screen.findByText('Nenhuma cobrança')).toBeInTheDocument()
+  })
+
+  it('shows Reconectando when the first load fails', async () => {
+    mockFetch(() => Promise.reject(new TypeError('network')))
+    render(<ChargeList merchantAccountId="m" />)
+    expect(await screen.findByText('Reconectando…')).toBeInTheDocument()
+  })
+
+  it('retries a refund with the same key', async () => {
+    let n = 0
+    const calls = mockFetch((url, init) => {
+      if (init?.method !== 'POST') return json(200, [c('c', 'PAID', 750)])
+      return n++ === 0 ? Promise.reject(new TypeError('network')) : json(202, { transferId: 't', status: 'POST_REQUESTED' })
+    })
+    render(<ChargeList merchantAccountId="m" />)
+    const btn = await screen.findByRole('button', { name: 'Devolver' })
+    await userEvent.click(btn)
+    await screen.findByRole('alert')
+    await userEvent.click(screen.getByRole('button', { name: 'Devolver' }))
+    await vi.waitFor(() => expect(calls.filter((x) => x.init?.method === 'POST')).toHaveLength(2))
+    const posts = calls.filter((x) => x.init?.method === 'POST')
+    expect(headerOf(posts[1], 'Idempotency-Key')).toBe(headerOf(posts[0], 'Idempotency-Key'))
+  })
+
+  it('shows REFUND_EXCEEDS_PAID', async () => {
+    mockFetch((_u, init) => (init?.method === 'POST' ? json(422, { code: 'REFUND_EXCEEDS_PAID', message: 'x' }) : json(200, [c('c', 'PAID', 750)])))
+    render(<ChargeList merchantAccountId="m" />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Devolver' }))
+    expect(await screen.findByText('Devolução maior que o valor pago')).toBeInTheDocument()
   })
 })
