@@ -33,7 +33,7 @@ public final class BrCode {
         String account = tlv("00", GUI) + tlv("25", URL_PREFIX + chargeId);
         String body = tlv("00", "01") + tlv("01", "12") + tlv("26", account) + tlv("52", "0000")
                 + tlv("53", "986") + tlv("54", amount) + tlv("58", "BR")
-                + tlv("59", clean(merchantName, 25)) + tlv("60", clean(city, 15))
+                + tlv("59", clean(merchantName, 25, "LOJISTA")) + tlv("60", clean(city, 15, "SAO PAULO"))
                 + tlv("62", tlv("05", "***")) + "6304";
         return body + String.format(Locale.ROOT, "%04X", Crc16.ccittFalse(body.getBytes(StandardCharsets.US_ASCII)));
     }
@@ -96,9 +96,10 @@ public final class BrCode {
         return id + String.format(Locale.ROOT, "%02d", value.length()) + value;
     }
 
-    private static String clean(String s, int max) {
+    private static String clean(String s, int max, String fallback) {
         String n = Normalizer.normalize(s, Normalizer.Form.NFD).replaceAll("\\p{M}", "")
-                .toUpperCase(Locale.ROOT).replaceAll("[^A-Z0-9 ]", "");
+                .toUpperCase(Locale.ROOT).replaceAll("[^A-Z0-9 ]", "").strip();
+        if (n.isEmpty()) return fallback;
         return n.length() > max ? n.substring(0, max) : n;
     }
 }

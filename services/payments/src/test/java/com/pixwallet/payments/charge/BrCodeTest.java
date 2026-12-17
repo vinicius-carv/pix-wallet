@@ -51,6 +51,19 @@ class BrCodeTest {
         assertThatThrownBy(() -> BrCode.parse(payload)).isInstanceOf(BrCode.InvalidBrCodeException.class);
     }
 
+    private static void invalid(String payload, String reason) {
+        assertThatThrownBy(() -> BrCode.parse(payload))
+                .isInstanceOf(BrCode.InvalidBrCodeException.class)
+                .hasMessageContaining(reason);
+    }
+
+    @Test
+    void emptyNameAndCityFallBack() {
+        String p = BrCode.encode(ID, 100, "\u65e5\u672c@@@", "@@");
+        assertThat(p).contains("5907LOJISTA", "6009SAO PAULO");
+        assertThat(BrCode.parse(p).chargeId()).isEqualTo(ID);
+    }
+
     @Test
     void sanityOfHelpers() {
         assertThat(BrCode.parse(withAmount("1.00")).amountCents()).isEqualTo(100);
@@ -68,7 +81,8 @@ class BrCodeTest {
     void rejectsMissingMandatoryFields() {
         invalid(build(ACCT, tlv("54", "1.00")));                       // no 00
         invalid(build(tlv("00", "01"), tlv("54", "1.00")));            // no 26
-        invalid(tlv("00", "01") + ACCT + tlv("54", "1.00"));           // no 63 at all
+        // 63 is only reachable as the CRC tail: a payload without it is "missing CRC" by construction
+        invalid(tlv("00", "01") + ACCT + tlv("54", "1.00"), "missing CRC");
         invalid(build(tlv("00", "01"), ACCT));                         // no 54
     }
 
@@ -81,12 +95,12 @@ class BrCodeTest {
     @Test
     void rejectsTlvHeaderProblems() {
         String ok = tlv("00", "01") + ACCT + tlv("54", "1.00");
-        invalid(build(ok, "5800"));                                    // LEN 00
-        invalid(build(ok, "AB02XY"));                                  // non-digit ID
-        invalid(build(ok, "580X"));                                    // non-digit LEN
-        invalid(build(ok, "9999"));                                    // length past the end
-        invalid(build(ok, "5810BR"));                                  // length past the end
-        invalid(build(ok, "58"));                                      // truncated header
+        invalid(build(ok, "5800"), "empty TLV");                                    // LEN 00
+        invalid(build(ok, "AB02XY"), "non-digit");                                  // non-digit ID
+        invalid(build(ok, "580X"), "non-digit");                                    // non-digit LEN
+        invalid(build(ok, "9999"), "length out of range");
+        invalid(build(ok, "5899BR"), "length out of range");           // overruns before 6304
+        invalid(build(ok, "5808ab"), "truncated TLV");                 // value swallows 6304 + 2 CRC chars, 2 left
     }
 
     @Test
