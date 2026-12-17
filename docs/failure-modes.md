@@ -1,7 +1,7 @@
-# Failure modes (slice 1)
+# Failure modes (slice 2)
 
-Each entry follows the failure catalogue in the design spec (section 8.8, numbered 1-15). Slice 1
-implements entries 1, 2, 3, 4, 7, 8, 9 and 15, plus the ledger-down cancel protocol. The others
+Each entry follows the failure catalogue in the design spec (section 8.8, numbered 1-15). Slices 1 and 2
+implement entries 1 to 9, 11, 12 and 15, plus the ledger-down cancel protocol. The others
 depend on features from later slices and are listed at the end.
 
 Conventions: "signals" are log fields (structured JSON, `saga_id` / `transfer_id` in MDC) and
@@ -16,9 +16,13 @@ tests with `./gradlew :services:<svc>:test --tests '<Class>.<method>'`. All need
 | 2 | Same `Idempotency-Key`, different body | `TransferApiIT#sameKeyDifferentBody` |
 | 3 | 100 concurrent transfers, balance for 37 | `MoneyPathSystemTest#hundredConcurrentTransfers` |
 | 4 | Concurrent A to B and B to A | `PostingServiceIT#crossTransfersDoNotDeadlock` |
+| 5 | Two payers pay the same QR charge | `ChargeConcurrencyIT#twoPayersOnePaid` |
+| 6 | Payment racing charge expiry | `ChargeConcurrencyIT#paymentRacingExpiry` |
 | 7 | Crash after DB commit, before Kafka publish | `MoneyPathSystemTest#crashBeforePublish` |
 | 8 | Ledger receives the same command twice | `LedgerCommandListenerIT#duplicateEventIdProcessedOnce` |
 | 9 | Kafka down for 30 s mid-saga | `MoneyPathSystemTest#kafkaDown30s` |
+| 11 | Night limit under concurrent transfers | `NightLimitIT#concurrentTransfersNeverExceedLimit` |
+| 12 | Concurrent partial refunds | `RefundIT#concurrentRefundsNeverExceedPaid` |
 | 15 | Ledger invariants after every test | `PostingServiceIT#invariantsHold`, `MoneyPathSystemTest#ledgerStaysBalanced` |
 | - | Ledger down: cancel protocol | `MoneyPathSystemTest#ledgerDownSettlesExactlyOnce` |
 
@@ -117,6 +121,54 @@ so that two transactions creating rows for new accounts cannot deadlock either.
 **Tests.** `PostingServiceIT#crossTransfersDoNotDeadlock`,
 `PostingServiceIT#crossTransfersBetweenNewAccountsDoNotDeadlock`.
 
+## 5. Two payers pay the same QR charge
+
+**Scenario.** Two people scan the same charge and pay at the same moment.
+
+**What happens.** Exactly one payment is accepted (`202`); the other gets `409 CHARGE_NOT_PAYABLE`. The charge ends
+`PAID` by the winner, one `CHARGE_PAYMENT` saga exists, the winner is debited once, the loser not at all, and the
+merchant is credited once. A payment that fails (for example insufficient funds) returns the charge to `PENDING`
+and releases the night limit, so the other payer can then pay.
+
+**Mechanism.** `ChargeRepository#markPaying` is one `UPDATE charges SET status='PAYING' ... WHERE id=? AND
+status='PENDING' AND expires_at > ?` inside the saga's start transaction. Postgres serializes the two updates on
+the row; the second sees `PAYING` and updates 0 rows. A refused guard rolls the start transaction back, so no
+saga row, outbox row or limit reservation survives for the loser ([ADR 0008](adr/0008-charges-reuse-transfer-saga.md)).
+
+**Signals.** Response `409` with `code: CHARGE_NOT_PAYABLE`; `charges.status`, `paid_by_account_id`,
+`paying_transfer_id`; a single `transfers` row of kind `CHARGE_PAYMENT` with that `charge_id`; one `ChargePaid`
+outbox row; payments log `CHARGE_PAYMENT saga started` once and `CHARGE_PAYMENT refused: CHARGE_NOT_PAYABLE`.
+
+**Reproduce.** `./gradlew :services:payments:test --tests '*ChargeConcurrencyIT.twoPayersOnePaid'` (20 rounds,
+latch-released) or `./gradlew :tests:system:test --tests '*ChargeSystemTest.twoPayersSameChargeOneDebit'`.
+
+**Tests.** `ChargeConcurrencyIT#twoPayersOnePaid`; `ChargeSystemTest#twoPayersSameChargeOneDebit` (end to end:
+winner 15_000, loser 20_000, merchant 5_000); `ChargeApiIT#failedPaymentReturnsToPending`,
+`ChargeApiIT#payCompletes`.
+
+## 6. Payment racing charge expiry
+
+**Scenario.** A payment arrives at the instant the charge expires, while the expiry job is running.
+
+**What happens.** Either the payment wins (charge `PAYING`, then `PAID`, never `EXPIRED`) or expiry wins (charge
+`EXPIRED`, payment answered `409 CHARGE_NOT_PAYABLE`, no saga, nothing reserved). Never both. A payment made
+after `expires_at` but before the job's next pass is already refused.
+
+**Mechanism.** Both sides are conditional updates on `status='PENDING'`: payment adds `expires_at > now`, expiry
+adds `expires_at <= now` and takes rows with `FOR UPDATE SKIP LOCKED`, then re-checks `status='PENDING'` in the outer
+update. A row locked by an in-flight payment is skipped and expired on a later pass only if that payment fails
+and returns the charge to `PENDING`. `now` comes from the injected `Clock`.
+
+**Signals.** `charges.status`; `ChargeExpired` outbox row (one per expiry); log `charges expired count=N`;
+`409 CHARGE_NOT_PAYABLE` on the losing payment.
+
+**Reproduce.** `./gradlew :services:payments:test --tests '*ChargeConcurrencyIT.paymentRacingExpiry'` (50 rounds
+at repository level; in the last recorded run payment won 28 and expiry 22, so both sides are exercised).
+
+**Tests.** `ChargeConcurrencyIT#paymentRacingExpiry`; `ChargeApiIT#paidAfterExpiryTimeBeforeJob` (clock at exactly
+`expires_at`, job not run: 409, still `PENDING`); `ChargeConcurrencyIT#expiryJobEmitsEvent` (one event, idempotent
+on re-run).
+
 ## 7. Crash after DB commit, before the Kafka publish
 
 **Scenario.** The payments process dies after committing the transfer and its outbox row but before the
@@ -184,6 +236,58 @@ container before the POST, asserts the status is non-terminal after 30 s, unpaus
 within 60 s). Manually: `docker compose --profile core pause kafka`, send a transfer, wait, `unpause kafka`.
 
 **Tests.** `MoneyPathSystemTest#kafkaDown30s`.
+
+## 11. Night limit under concurrent transfers
+
+**Scenario.** A person fires 20 concurrent transfers of R$ 70,00 during the night window (limit R$ 1.000,00).
+
+**What happens.** 14 are accepted (`202`, R$ 980,00 reserved) and 6 get `422 NIGHT_LIMIT_EXCEEDED`. The reserved
+total never exceeds 100_000 cents. A refusal is stored under its `Idempotency-Key` and replays the same 422 even
+after the window closes. A transfer that later fails (insufficient funds) releases its share exactly once, even if
+the rejection event is delivered twice; a completed one keeps it. Deposits, refunds and merchant payers have no
+limit, and daytime has none.
+
+**Mechanism.** `NightLimitRepository#reserve` upserts the `(account, window)` row and takes `SELECT ... FOR UPDATE`;
+it adds the amount only if the sum stays within the limit, in the same transaction as the saga row. Release is in
+`SagaSideEffects#onTerminal` for any non-`COMPLETED` end ([ADR 0009](adr/0009-night-limit-reservation.md)). The
+window comes from `NightWindow#of` over the injected clock.
+
+**Signals.** `night_limit_usage.reserved_cents` per `(account_id, window_start)`; `422` with `code:
+NIGHT_LIMIT_EXCEEDED`; log `TRANSFER refused: NIGHT_LIMIT_EXCEEDED ... nightWindow=2026-12-17`.
+
+**Reproduce.** `./gradlew :services:payments:test --tests '*NightLimitIT.concurrentTransfersNeverExceedLimit'`.
+
+**Tests.** `NightLimitIT#concurrentTransfersNeverExceedLimit` (14 accepted, 6 refused, 98_000 reserved, 14 distinct
+sagas); `NightLimitIT#refusalIsStoredAndReplayed`; `NightLimitIT#failedSagaReleasesReservation`;
+`NightLimitIT#completedSagaKeepsReservation`; `NightLimitIT#daytimeHasNoLimit`; `NightLimitIT#merchantPayerHasNoLimit`;
+`NightWindowTest#windowBoundaries` (19:59:59, 20:00, 23:59, 00:00, 05:59:59, 06:00).
+
+## 12. Concurrent partial refunds
+
+**Scenario.** Ten concurrent refunds against a paid charge, whose requested total is more than was paid.
+
+**What happens.** Accepted refunds add up to at most the paid amount; the rest get `422 REFUND_EXCEEDS_PAID`.
+In the end-to-end test 3 of 10 are accepted, `refundedCents` is 9_000 and `refundableCents` 1_000 (the
+amounts are chosen so a fourth does not fit). A refund the ledger rejects (the merchant already spent the
+money) ends `REJECTED_FUNDS` and releases its reservation, leaving the charge `PAID` with `refundedCents` back to
+what it was. A refund of an unpaid charge is `422 CHARGE_NOT_REFUNDABLE`.
+
+**Mechanism.** The refund is reserved at creation under `SELECT ... FOR UPDATE` on the charge row
+(`ChargeRepository#lockForRefund`), where the bound is checked and `refunded_cents` is incremented in the same
+transaction as the saga row, so concurrent refunds queue on the lock and each sees the others' reservations.
+`CHECK (refunded_cents BETWEEN 0 AND amount_cents)` is the backstop; the release is guarded
+(`refunded_cents >= ?`) so it can never go below zero.
+
+**Signals.** `charges.refunded_cents`; `transfers` rows of kind `REFUND`; `422 REFUND_EXCEEDS_PAID`;
+payments log `REFUND refused: REFUND_EXCEEDS_PAID`; error log `refund ... release would make charge ... negative`
+if the release guard ever trips (should not).
+
+**Reproduce.** `./gradlew :services:payments:test --tests '*RefundIT.concurrentRefundsNeverExceedPaid'`;
+`./gradlew :tests:system:test --tests '*ChargeSystemTest.concurrentRefundsEndToEnd'`.
+
+**Tests.** `RefundIT#concurrentRefundsNeverExceedPaid`; `RefundIT#partialRefundsAddUp`;
+`RefundIT#rejectedRefundReleasesAmount`; `RefundIT#notPaidNotRefundable`; `ChargeSystemTest#concurrentRefundsEndToEnd`;
+`ChargeSystemTest#refundFailsWhenMerchantSpentMoney`.
 
 ## 15. Ledger invariants after every scenario
 
@@ -278,16 +382,16 @@ Stated plainly so nobody has to discover them:
   `TransferApiIT#depositWithCodelessAccounts404Is503AndRetryable`.
 - **No reconciliation job yet.** The ledger is the source of truth and the saga/ledger agreement relies on
   the mechanisms above; the planned reconciler (spec section 8.6) is not implemented.
+- **Slice 2 additions.** A charge whose payment saga is stuck in `CANCEL_REQUESTED` stays `PAYING` (not payable,
+  not expired) until the ledger resolves it. `ChargeRepository#markPaid` returning false (called from `SagaSideEffects`) is only logged. A
+  refund saga that ends `FAILED` by timeout is not covered by a dedicated test (it shares the code path of the
+  rejected refund). The BR Code is simulated and not registered with any PSP. The web app has no login.
 - **Single Kafka broker and replication factor 1**, local only.
 
 ## Planned entries (later slices)
 
 | # | Scenario | Slice |
 |---|---|---|
-| 5 | Two payers pay the same QR charge | planned - slice 2 |
-| 6 | Payment racing charge expiry | planned - slice 2 |
 | 10 | Fraud service down: timeout, retries, FAILED with limit released | planned - slice 3 |
-| 11 | Night limit under concurrent transfers | planned - slice 2 |
-| 12 | Concurrent partial refunds | planned - slice 2 |
 | 13 | Webhook endpoint returns 500 then 200 | planned - slice 3 |
 | 14 | Poison message lands in DLQ, others keep flowing | planned - slice 3 |

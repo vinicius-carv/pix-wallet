@@ -1,4 +1,4 @@
-# Event flows (slice 1)
+# Event flows (slice 2)
 
 ## Topics
 
@@ -6,7 +6,7 @@
 |---|---|---|---|---|
 | `ledger.commands` | payments | ledger | debit account id | `LedgerPostRequested`, `LedgerCancelRequested` |
 | `ledger.events` | ledger | payments | saga id | `LedgerPosted`, `LedgerRejected`, `LedgerCancelled` |
-| `payments.events` | payments | none yet (slice 3+) | transfer id | `TransferCompleted`, `TransferFailed` |
+| `payments.events` | payments | none yet (slice 3+) | transfer id (charge id for charge events) | `TransferCompleted`, `TransferFailed`, `ChargePaid`, `ChargeExpired` |
 | `ledger.commands.DLT` | ledger error handler | none (manual) | original | poison commands |
 | `ledger.events.DLT` | payments error handler | none (manual) | original | poison ledger events |
 
@@ -28,8 +28,10 @@ this: ledger locks do ([ADR 0004](adr/0004-ledger-lock-ordering.md)).
 | `LedgerPosted` | `{sagaId, postingId}` |
 | `LedgerRejected` | `{sagaId, reason}` (`INSUFFICIENT_FUNDS`) |
 | `LedgerCancelled` | `{sagaId}` |
-| `TransferCompleted` | `{transferId, payerAccountId, payeeAccountId, amountCents}` |
-| `TransferFailed` | `{transferId, status, reason}` |
+| `TransferCompleted` | `{transferId, kind, chargeId, payerAccountId, payeeAccountId, amountCents}` (`chargeId` nullable) |
+| `TransferFailed` | `{transferId, kind, chargeId, status, reason}` |
+| `ChargePaid` | `{chargeId, merchantAccountId, payerAccountId, amountCents}` |
+| `ChargeExpired` | `{chargeId}` |
 
 The saga id is the transfer id. A deposit is a transfer from the cash-in account; before it starts, payments checks
 that the target account exists (`GET /accounts/{id}` on accounts) and answers `404 ACCOUNT_NOT_FOUND` otherwise.
@@ -54,8 +56,9 @@ stateDiagram-v2
 
 Defaults: `saga.retry-after=5s`, `saga.max-attempts=3` (the first emission counts as attempt 1, so
 the post is sent up to 3 times). Terminal states ignore later ledger replies: the update is
-conditional on the status being `POST_REQUESTED` or `CANCEL_REQUESTED`. Slices 2 and 3 insert
-limit and fraud states before `POST_REQUESTED`.
+conditional on the status being `POST_REQUESTED` or `CANCEL_REQUESTED`. Charge payments and refunds run through this same machine (kind `CHARGE_PAYMENT` / `REFUND`). The night limit
+adds no state: a refused reservation is a stored 422 before any saga row exists ([ADR 0009](adr/0009-night-limit-reservation.md)).
+Slice 3 may insert fraud states before `POST_REQUESTED`.
 
 ## Sequence: transfer success
 
@@ -153,6 +156,104 @@ ends `COMPLETED` with one debit. The first branch is reachable when the post is 
 processed (for example it was sent to the DLT) or when the two commands land on the ledger
 concurrently and the cancel's insert wins the row. Both outcomes are safe: money moves at most once, and
 only if the saga ends `COMPLETED`. Tests: [failure-modes.md](failure-modes.md#ledger-down-cancel-protocol).
+
+## Sequence: charge payment, success
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Payer client
+    participant P as payments
+    participant K as Kafka
+    participant L as ledger
+    C->>P: POST /charge-payments {payerAccountId, brCode} (Idempotency-Key)
+    Note over P: parse BR Code (CRC, TLV), compare amount with the stored charge
+    Note over P: one DB tx: night-limit reserve, charges PENDING to PAYING (not expired),<br/>transfers CHARGE_PAYMENT, outbox LedgerPostRequested, idempotency COMPLETED
+    P-->>C: 202 {transferId, POST_REQUESTED, chargeId}
+    P->>K: LedgerPostRequested (payer to merchant)
+    K->>L: LedgerPostRequested
+    L->>K: LedgerPosted
+    K->>P: LedgerPosted
+    Note over P: one DB tx: transfers COMPLETED, charges PAYING to PAID,<br/>outbox TransferCompleted + ChargePaid
+    C->>P: GET /charges/{id}
+    P-->>C: status PAID
+```
+
+## Sequence: charge payment, funds failure returns to PENDING
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Payer client
+    participant P as payments
+    participant K as Kafka
+    participant L as ledger
+    C->>P: POST /charge-payments
+    Note over P: reserve limit, charge PENDING to PAYING, saga row
+    P-->>C: 202 POST_REQUESTED
+    P->>K: LedgerPostRequested
+    K->>L: LedgerPostRequested
+    Note over L: balance too low: postings REJECTED, no entries
+    L->>K: LedgerRejected {INSUFFICIENT_FUNDS}
+    K->>P: LedgerRejected
+    Note over P: one DB tx: transfers REJECTED_FUNDS, night-limit released,<br/>charges PAYING to PENDING (only for this saga), outbox TransferFailed
+    C->>P: GET /charges/{id}
+    P-->>C: status PENDING, payable again
+```
+
+## Sequence: payment racing expiry
+
+Both sides use one conditional update on the same row; whichever commits first wins. Time comes from the
+injected clock. Verified in `ChargeConcurrencyIT#paymentRacingExpiry` (see [failure-modes.md](failure-modes.md)).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Payer client
+    participant P as payments (request)
+    participant J as payments (ChargeExpiryJob)
+    participant DB as charges row
+    C->>P: POST /charge-payments (near expires_at)
+    par payment
+        P->>DB: UPDATE ... SET PAYING WHERE status=PENDING AND expires_at > now
+    and expiry
+        J->>DB: UPDATE ... SET EXPIRED WHERE status=PENDING AND expires_at <= now (SKIP LOCKED)
+    end
+    alt payment wins (1 row)
+        P-->>C: 202, saga starts, charge PAYING, job finds no PENDING row
+    else expiry wins, or now is past expires_at
+        P-->>C: 409 CHARGE_NOT_PAYABLE, nothing reserved, no saga row
+        J->>J: outbox ChargeExpired
+    end
+```
+
+## Sequence: refund
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant M as Merchant client
+    participant P as payments
+    participant K as Kafka
+    participant L as ledger
+    M->>P: POST /charges/{id}/refunds {amountCents} (Idempotency-Key)
+    Note over P: one DB tx: SELECT charge FOR UPDATE, check PAID and<br/>refunded + amount <= paid, refunded_cents += amount,<br/>transfers REFUND, outbox LedgerPostRequested
+    P-->>M: 202 {transferId, POST_REQUESTED, chargeId}
+    P->>K: LedgerPostRequested (merchant to original payer)
+    K->>L: LedgerPostRequested
+    alt merchant has the money
+        L->>K: LedgerPosted
+        K->>P: LedgerPosted
+        Note over P: transfers COMPLETED, refunded_cents stays
+    else merchant balance too low
+        L->>K: LedgerRejected {INSUFFICIENT_FUNDS}
+        K->>P: LedgerRejected
+        Note over P: transfers REJECTED_FUNDS, refunded_cents -= amount (released)
+    end
+```
+
+A refund that would exceed the paid amount never reaches Kafka: the guard refuses it under the row lock with a
+stored `422 REFUND_EXCEEDS_PAID`.
 
 ## Delivery guarantees
 
