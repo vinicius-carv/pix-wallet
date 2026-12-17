@@ -59,6 +59,14 @@ public abstract class AbstractPaymentsIT {
         r.add("saga.max-attempts", () -> "3");
     }
 
+    /** Makes accounts report {@code accountId} as existing, as the deposit path requires. */
+    protected static void stubAccount(UUID accountId) {
+        ACCOUNTS.stubFor(com.github.tomakehurst.wiremock.client.WireMock.get(
+                        com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo("/accounts/" + accountId))
+                .willReturn(com.github.tomakehurst.wiremock.client.WireMock.okJson(
+                        "{\"accountId\":\"" + accountId + "\",\"holderName\":\"Test\",\"type\":\"PERSON\"}")));
+    }
+
     @LocalServerPort
     protected int port;
 

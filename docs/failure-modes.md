@@ -20,7 +20,7 @@ tests with `./gradlew :services:<svc>:test --tests '<Class>.<method>'`. All need
 | 8 | Ledger receives the same command twice | `LedgerCommandListenerIT#duplicateEventIdProcessedOnce` |
 | 9 | Kafka down for 30 s mid-saga | `MoneyPathSystemTest#kafkaDown30s` |
 | 15 | Ledger invariants after every test | `PostingServiceIT#invariantsHold`, `MoneyPathSystemTest#ledgerStaysBalanced` |
-| - | Ledger down: cancel protocol | `MoneyPathSystemTest#ledgerDownCancelsCleanly` |
+| - | Ledger down: cancel protocol | `MoneyPathSystemTest#ledgerDownSettlesExactlyOnce` |
 
 ---
 
@@ -228,15 +228,15 @@ cancel make the first writer win ([ADR 0007](adr/0007-post-cancel-resolution.md)
 while it is `POST_REQUESTED` or `CANCEL_REQUESTED`, so later replies are no-ops.
 
 **Signals.** `transfers.status = CANCEL_REQUESTED`; payments log `ledger reply overdue, post re-emitted
-attempt=N` and `ledger reply overdue after N attempts, cancel requested` (warn); ledger log `ledger outcome
+attempt=N` (INFO, `SagaTimeoutScheduler`) and `ledger reply overdue after N attempts, cancel requested` (the only WARN); ledger log `ledger outcome
 LedgerPosted|LedgerCancelled`; payments log `saga COMPLETED|FAILED on <event type>`.
 
-**Reproduce.** `./gradlew :tests:system:test --tests '*MoneyPathSystemTest.ledgerDownCancelsCleanly'`
+**Reproduce.** `./gradlew :tests:system:test --tests '*MoneyPathSystemTest.ledgerDownSettlesExactlyOnce'`
 (stops the ledger, sends a transfer, waits for `CANCEL_REQUESTED`, restarts the ledger, expects `COMPLETED`
 with one debit). Manually: `docker compose --profile core stop ledger`, send a transfer, wait about 20 s,
 `docker compose --profile core start ledger`.
 
-**Tests.** `MoneyPathSystemTest#ledgerDownCancelsCleanly` (post-first branch end to end);
+**Tests.** `MoneyPathSystemTest#ledgerDownSettlesExactlyOnce` (post-first branch end to end);
 `PostingServiceIT#cancelBeforePostWins`, `PostingServiceIT#postBeforeCancelWins`,
 `PostingServiceIT#concurrentPostAndCancelSingleOutcome` (both branches in the ledger);
 `SagaIT#noReplyReemitsThenCancels`, `SagaIT#latePostedAfterCancelRequestCompletes` (payments side).
@@ -248,7 +248,8 @@ A malformed envelope or an invalid post (for example amount not positive, or deb
 `ledger.commands.DLT` (same partition) and the offset advances, so other commands keep flowing. The ledger
 transaction rolls back, so the inbox mark is not kept. Payments cannot produce such a command today (amount
 and same-account are validated before the saga starts, and a `CHECK` forbids payer = payee), so this guards
-against bugs and foreign producers. If it did happen for a saga, the saga would see no reply, re-emit up to
+against bugs and foreign producers. The chain below is reasoned from the code, not covered by a test (only the malformed-payload DLT hop is tested:
+`LedgerCommandListenerIT#malformedPayloadGoesToDlt`). If it did happen for a saga, the saga would see no reply, re-emit up to
 the attempt limit (each copy also dead-lettered), then send a cancel, which the ledger processes normally
 and answers `LedgerCancelled`: the saga ends `FAILED` with reason `TIMEOUT` and no money moved. Payments applies the same handling to
 `ledger.events` (`ledger.events.DLT`). Nothing consumes either DLT yet and there is no alert (slice 4);
@@ -265,13 +266,16 @@ Stated plainly so nobody has to discover them:
 - **`CANCEL_REQUESTED` has no cap.** While the ledger stays unreachable the scheduler re-sends the cancel every
   `saga.retry-after` forever. It is harmless (the ledger answers idempotently) but noisy. Alerting on stuck
   sagas arrives in slice 4.
-- **Deposits do not verify that the target account exists.** `POST /deposits` does not call accounts, so a deposit
-  to an unknown account id creates a ledger balance row for it. Tracked for the final review.
 - **No authentication** until slice 5. Anyone who can reach the ports can move money.
 - **No distributed tracing or metrics** until slice 4. Correlate with the `saga_id` / `transfer_id` log fields.
 - **DLTs are not consumed or alerted on** (see above).
 - **Accounts resolution is synchronous.** If accounts is down, new transfers get `503 ACCOUNTS_UNAVAILABLE`
-  (retryable with the same key). Transfers already accepted are not affected.
+  (retryable with the same key). Transfers already accepted are not affected. Deposits depend on accounts the
+  same way: `POST /deposits` first calls `GET /accounts/{id}`. A definitive `404 ACCOUNT_NOT_FOUND` is stored and
+  replayed for the same key with no transfer or ledger command; any other answer (5xx, timeout, a 404 without
+  that code) is a retryable `503 ACCOUNTS_UNAVAILABLE` and the key is released. Covered by
+  `TransferApiIT#depositToUnknownAccountIs404AndReplays` and
+  `TransferApiIT#depositWithCodelessAccounts404Is503AndRetryable`.
 - **No reconciliation job yet.** The ledger is the source of truth and the saga/ledger agreement relies on
   the mechanisms above; the planned reconciler (spec section 8.6) is not implemented.
 - **Single Kafka broker and replication factor 1**, local only.

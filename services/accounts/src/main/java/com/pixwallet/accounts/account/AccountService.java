@@ -39,4 +39,11 @@ public class AccountService {
         log.info("Account created accountId={} cpf={}", id, Mask.tail(digits));
         return new Account(id, holderName.trim(), "PERSON");
     }
+
+    public Account get(UUID id) {
+        return jdbc.sql("SELECT id, holder_name FROM accounts WHERE id = ?").param(id)
+                .query((rs, n) -> new Account(rs.getObject("id", UUID.class), rs.getString("holder_name"), "PERSON"))
+                .optional()
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "ACCOUNT_NOT_FOUND", "Account not found"));
+    }
 }

@@ -230,6 +230,7 @@ class TransferApiIT extends AbstractPaymentsIT {
     @Test
     void depositEmitsCashInPost() {
         UUID account = UUID.randomUUID();
+        stubAccount(account);
         var res = post("/deposits", key(), Map.of("accountId", account, "amountCents", 700));
         assertThat(res.status()).isEqualTo(202);
         UUID transferId = UUID.fromString(res.body().path("transferId").asString());
@@ -238,6 +239,45 @@ class TransferApiIT extends AbstractPaymentsIT {
         assertThat(cmd.key()).isEqualTo(TransferService.CASH_IN.toString());
         assertThat(json(cmd).path("payload").path("creditAccountId").asString()).isEqualTo(account.toString());
         assertThat(httpGet("/transfers/" + transferId).body().path("kind").asString()).isEqualTo("DEPOSIT");
+    }
+
+    long outboxRows() {
+        return jdbc.sql("SELECT count(*) FROM outbox").query(Long.class).single();
+    }
+
+    @Test
+    void depositToUnknownAccountIs404AndReplays() {
+        UUID account = UUID.randomUUID();
+        String k = key();
+        ACCOUNTS.stubFor(get(urlPathEqualTo("/accounts/" + account)).willReturn(aResponse().withStatus(404)
+                .withHeader("Content-Type", "application/json")
+                .withBody("{\"code\":\"ACCOUNT_NOT_FOUND\",\"message\":\"Account not found\"}")));
+        long outboxBefore = outboxRows(), transfersBefore = jdbc.sql("SELECT count(*) FROM transfers").query(Long.class).single();
+
+        var first = post("/deposits", k, Map.of("accountId", account, "amountCents", 700));
+        assertThat(first.status()).isEqualTo(404);
+        assertThat(first.body().path("code").asString()).isEqualTo("ACCOUNT_NOT_FOUND");
+        var replay = post("/deposits", k, Map.of("accountId", account, "amountCents", 700));
+        assertThat(replay.status()).isEqualTo(404);
+        assertThat(replay.body()).isEqualTo(first.body());
+
+        ACCOUNTS.verify(1, getRequestedFor(urlPathEqualTo("/accounts/" + account)));
+        assertThat(outboxRows()).isEqualTo(outboxBefore);
+        assertThat(jdbc.sql("SELECT count(*) FROM transfers").query(Long.class).single()).isEqualTo(transfersBefore);
+    }
+
+    @Test
+    void depositWithCodelessAccounts404Is503AndRetryable() {
+        UUID account = UUID.randomUUID();
+        String k = key();
+        ACCOUNTS.stubFor(get(urlPathEqualTo("/accounts/" + account)).willReturn(aResponse().withStatus(404)));
+
+        var down = post("/deposits", k, Map.of("accountId", account, "amountCents", 700));
+        assertThat(down.status()).isEqualTo(503);
+        assertThat(down.body().path("code").asString()).isEqualTo("ACCOUNTS_UNAVAILABLE");
+
+        stubAccount(account);
+        assertThat(post("/deposits", k, Map.of("accountId", account, "amountCents", 700)).status()).isEqualTo(202);
     }
 
     @Test

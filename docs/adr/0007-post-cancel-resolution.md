@@ -32,7 +32,7 @@ update, so stale or duplicate replies are no-ops.
 
 - No scenario moves money for a failed saga, and none debits twice. Verified in the ledger
   (`PostingServiceIT#cancelBeforePostWins`, `postBeforeCancelWins`, `concurrentPostAndCancelSingleOutcome`) and
-  end to end (`MoneyPathSystemTest#ledgerDownCancelsCleanly`).
+  end to end (`MoneyPathSystemTest#ledgerDownSettlesExactlyOnce`).
 - Because both commands are keyed by the payer and share a partition, a plain ledger outage ends in `COMPLETED`:
   the queued post precedes the cancel. FAILED needs the post to be lost (for example dead-lettered). This is
   safe, but "timeout" does not mean "failure". If a stricter rule is wanted (fail the transfer even if the

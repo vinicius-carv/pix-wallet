@@ -35,8 +35,10 @@ class MoneyPathSystemTest {
 
     @AfterEach
     void ledgerStaysBalanced() {
-        // a failed test must not leave a service down for the next one
+        // a failed test must not leave the broker frozen, a service down or the relay paused for the next one
+        SystemHarness.unpauseKafka();
         for (var s : SystemHarness.Service.values()) SystemHarness.ensureRunning(s);
+        bean(PAYMENTS, OutboxRelay.class).resume();
         // test 15: double-entry invariants hold after every scenario
         assertThat(bean(LEDGER, InvariantChecker.class).violations()).isEmpty();
     }
@@ -151,7 +153,7 @@ class MoneyPathSystemTest {
      * COMPLETED, debited exactly once, never FAILED with money moved.
      */
     @Test
-    void ledgerDownCancelsCleanly() {
+    void ledgerDownSettlesExactlyOnce() {
         String ana = account("Ana Souza");
         String bia = account("Bia Lima");
         String key = emailKey(bia);

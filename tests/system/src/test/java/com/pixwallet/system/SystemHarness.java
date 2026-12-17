@@ -107,8 +107,12 @@ public final class SystemHarness {
         DockerClientFactory.instance().client().pauseContainerCmd(KAFKA.getContainerId()).exec();
     }
 
+    /** Idempotent: a no-op when the broker is not frozen. */
     public static void unpauseKafka() {
-        DockerClientFactory.instance().client().unpauseContainerCmd(KAFKA.getContainerId()).exec();
+        var docker = DockerClientFactory.instance().client();
+        if (Boolean.TRUE.equals(docker.inspectContainerCmd(KAFKA.getContainerId()).exec().getState().getPaused())) {
+            docker.unpauseContainerCmd(KAFKA.getContainerId()).exec();
+        }
     }
 
     public static Client accounts() { return new Client(Service.ACCOUNTS); }

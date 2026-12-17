@@ -55,6 +55,18 @@ class AccountsApiIT extends AbstractAccountsIT {
     }
 
     @Test
+    void getAccountReturnsItOr404() throws Exception {
+        String id = newAccount("Ines Prado", cpf());
+        Res ok = call("GET", "/accounts/" + id, null);
+        assertThat(ok.status()).isEqualTo(200);
+        assertThat(ok.body().get("accountId").asString()).isEqualTo(id);
+
+        Res missing = call("GET", "/accounts/" + java.util.UUID.randomUUID(), null);
+        assertThat(missing.status()).isEqualTo(404);
+        assertThat(missing.body().get("code").asString()).isEqualTo("ACCOUNT_NOT_FOUND");
+    }
+
+    @Test
     void createAccountValidation() throws Exception {
         String cpf = cpf();
         Res r = call("POST", "/accounts", "{\"holderName\":\"Ana Maria Souza\",\"cpf\":\"" + cpf + "\"}");

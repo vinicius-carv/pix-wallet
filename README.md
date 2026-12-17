@@ -125,6 +125,7 @@ curl -s -X POST localhost:8081/accounts/$BIA/pix-keys -H 'Content-Type: applicat
 curl -s -X POST localhost:8082/deposits -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: dep-ana-1' -d "{\"accountId\":\"$ANA\",\"amountCents\":10000}"
 # {"transferId":"e726dc78-18ed-4b4a-bcf3-21ad033b0826","status":"POST_REQUESTED"}
+# (a deposit to an account id accounts does not know returns 404 ACCOUNT_NOT_FOUND)
 
 # Ana pays Bia R$ 25,00 by PIX key
 curl -s -X POST localhost:8082/transfers -H 'Content-Type: application/json' \

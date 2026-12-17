@@ -265,7 +265,7 @@ else insert two entries (-amount, +amount), update both balances (version+1) →
   - `hundredConcurrentTransfers` (**test 3**, end to end): Ana funded 3_700; 100 parallel transfers of 100 with distinct keys → after 60s exactly 37 `COMPLETED`, 63 `REJECTED_FUNDS`; Ana's balance 0.
   - `crashBeforePublish` (**test 7**): pause the payments outbox relay, create the transfer (202), `stop("payments")`, then `start("payments")` with the relay enabled → transfer `COMPLETED`, debited once.
   - `kafkaDown30s` (**test 9**): start a transfer, `pauseKafka(30s)` right after the 202 → after unpause, `COMPLETED` within 60s and debited once.
-  - `ledgerDownCancelsCleanly` (retry-after 1s, max-attempts 3): stop ledger, transfer → `CANCEL_REQUESTED`; start ledger → `FAILED`, no debit.
+  - `ledgerDownSettlesExactlyOnce` (retry-after 1s, max-attempts 3): stop ledger, transfer → `CANCEL_REQUESTED`; start ledger → `FAILED`, no debit.
 - [ ] **Step 2: Run** `./gradlew :tests:system:test` → failures show what is missing; fix the harness until only real defects remain. Fix any real defects in the owning service, each with a regression test there.
 - [ ] **Step 3: Run** `./gradlew build` → all modules PASS.
 - [ ] **Step 4: Run** `docker compose --profile core up -d --build`, then the README's curl walkthrough (deposit → transfer → balance) → `COMPLETED` and the expected balances.

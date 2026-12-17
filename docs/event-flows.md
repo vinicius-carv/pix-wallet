@@ -31,7 +31,8 @@ this: ledger locks do ([ADR 0004](adr/0004-ledger-lock-ordering.md)).
 | `TransferCompleted` | `{transferId, payerAccountId, payeeAccountId, amountCents}` |
 | `TransferFailed` | `{transferId, status, reason}` |
 
-The saga id is the transfer id. A deposit is a transfer from the cash-in account.
+The saga id is the transfer id. A deposit is a transfer from the cash-in account; before it starts, payments checks
+that the target account exists (`GET /accounts/{id}` on accounts) and answers `404 ACCOUNT_NOT_FOUND` otherwise.
 
 ## Saga state machine (payments)
 

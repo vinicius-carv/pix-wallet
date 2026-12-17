@@ -71,4 +71,30 @@ public class AccountsClient {
             throw new AccountsUnavailableException("accounts unreachable: " + e.getClass().getSimpleName(), e);
         }
     }
+
+    /** True/false only on a definitive answer (200, or 404 ACCOUNT_NOT_FOUND); anything else stays retryable. */
+    public boolean accountExists(UUID accountId) {
+        try {
+            return rest.get().uri("/accounts/{id}", accountId).exchange((req, res) -> {
+                int status = res.getStatusCode().value();
+                if (status == 200) {
+                    // parse to prove it is an account body, not some proxy's 200
+                    UUID.fromString(mapper.readTree(res.getBody()).path("accountId").asString());
+                    return true;
+                }
+                if (status == 404) {
+                    JsonNode body;
+                    try {
+                        body = mapper.readTree(res.getBody());
+                    } catch (JacksonException e) {
+                        body = null;
+                    }
+                    if (body != null && "ACCOUNT_NOT_FOUND".equals(body.path("code").asString(null))) return false;
+                }
+                throw new AccountsUnavailableException("accounts answered " + status, null);
+            });
+        } catch (RestClientException | JacksonException | IllegalArgumentException e) {
+            throw new AccountsUnavailableException("accounts unreachable: " + e.getClass().getSimpleName(), e);
+        }
+    }
 }

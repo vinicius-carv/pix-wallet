@@ -81,9 +81,11 @@ public class TransferService {
         if (account == null) return error(400, "INVALID_REQUEST", "accountId is required");
         long amount = body.path("amountCents").asLong();
 
-        return idempotent(key, IdempotencyService.requestHash("POST", "/deposits", body), () -> account.equals(CASH_IN)
-                ? store(key, error(422, "SAME_ACCOUNT", "Cannot deposit into the system account"))
-                : start(key, "DEPOSIT", CASH_IN, account, amount));
+        return idempotent(key, IdempotencyService.requestHash("POST", "/deposits", body), () -> {
+            if (account.equals(CASH_IN)) return store(key, error(422, "SAME_ACCOUNT", "Cannot deposit into the system account"));
+            if (!accounts.accountExists(account)) return store(key, error(404, "ACCOUNT_NOT_FOUND", "Account not found"));
+            return start(key, "DEPOSIT", CASH_IN, account, amount);
+        });
     }
 
     public static EventEnvelope postRequested(UUID sagaId, UUID debit, UUID credit, long amountCents) {

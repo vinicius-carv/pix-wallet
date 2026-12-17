@@ -22,6 +22,7 @@ class SagaIT extends AbstractPaymentsIT {
     @Autowired JdbcClient jdbc;
 
     UUID deposit(UUID account, long cents) {
+        stubAccount(account);
         var res = post("/deposits", "k-" + UUID.randomUUID(), Map.of("accountId", account, "amountCents", cents));
         assertThat(res.status()).isEqualTo(202);
         return UUID.fromString(res.body().path("transferId").asString());
