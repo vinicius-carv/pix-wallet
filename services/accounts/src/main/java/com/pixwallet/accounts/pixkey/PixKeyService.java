@@ -3,6 +3,8 @@ package com.pixwallet.accounts.pixkey;
 import com.pixwallet.accounts.ApiException;
 import com.pixwallet.accounts.Mask;
 import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -19,6 +21,8 @@ public class PixKeyService {
 
     public record Registered(KeyType keyType, String keyValue) {}
 
+    public record Listed(KeyType type, String value) {}
+
     public record Resolved(UUID accountId, String holderNameMasked) {}
 
     private final JdbcClient jdbc;
@@ -31,11 +35,15 @@ public class PixKeyService {
     public Registered register(UUID accountId, KeyType type, String value) {
         if (type == null) throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_REQUEST", "type is required");
         // Row lock serialises concurrent registrations so the per-account limit cannot be raced past.
+        // cpf is null for MERCHANT accounts, which may not hold CPF keys.
         String cpf = jdbc.sql("SELECT cpf FROM accounts WHERE id = ? FOR UPDATE")
                 .param(accountId)
-                .query(String.class)
+                .query((rs, n) -> Optional.ofNullable(rs.getString(1)))
                 .optional()
-                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "ACCOUNT_NOT_FOUND", "Account not found"));
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "ACCOUNT_NOT_FOUND", "Account not found"))
+                .orElse(null);
+        if (type == KeyType.CPF && cpf == null)
+            throw new ApiException(HttpStatus.UNPROCESSABLE_ENTITY, "CPF_KEY_NOT_ALLOWED", "Merchant accounts cannot register CPF keys");
 
         String normalized;
         if (type == KeyType.RANDOM) {
@@ -65,6 +73,15 @@ public class PixKeyService {
         }
         log.info("PIX key registered accountId={} type={} key={}", accountId, type, Mask.tail(normalized));
         return new Registered(type, normalized);
+    }
+
+    public List<Listed> list(UUID accountId) {
+        if (jdbc.sql("SELECT count(*) FROM accounts WHERE id = ?").param(accountId).query(Integer.class).single() == 0)
+            throw new ApiException(HttpStatus.NOT_FOUND, "ACCOUNT_NOT_FOUND", "Account not found");
+        return jdbc.sql("SELECT key_type, key_value FROM pix_keys WHERE account_id = ? ORDER BY created_at, id")
+                .param(accountId)
+                .query((rs, n) -> new Listed(KeyType.valueOf(rs.getString(1)), Mask.tail(rs.getString(2))))
+                .list();
     }
 
     public Resolved resolve(String raw) {
