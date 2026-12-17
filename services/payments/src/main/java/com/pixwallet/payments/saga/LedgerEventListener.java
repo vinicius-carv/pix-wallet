@@ -6,7 +6,7 @@ import com.pixwallet.messaging.outbox.OutboxWriter;
 import com.pixwallet.payments.transfer.TransferRepository;
 import com.pixwallet.payments.transfer.TransferRepository.Transfer;
 import com.pixwallet.payments.transfer.TransferStatus;
-import java.util.Map;
+import java.util.HashMap;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -87,12 +87,20 @@ public class LedgerEventListener {
 
     private void emit(Transfer t, EventEnvelope cause) {
         String id = t.id().toString();
-        EventEnvelope event = t.status() == TransferStatus.COMPLETED
-                ? EventEnvelope.of("TransferCompleted", id, Map.of("transferId", t.id(),
-                        "payerAccountId", t.payerAccountId(), "payeeAccountId", t.payeeAccountId(),
-                        "amountCents", t.amountCents()))
-                : EventEnvelope.of("TransferFailed", id, Map.of("transferId", t.id(),
-                        "status", t.status().name(), "reason", t.failureReason()));
+        var payload = new HashMap<String, Object>(); // chargeId is null for non-charge sagas
+        payload.put("transferId", t.id());
+        payload.put("kind", t.kind());
+        payload.put("chargeId", t.chargeId());
+        if (t.status() == TransferStatus.COMPLETED) {
+            payload.put("payerAccountId", t.payerAccountId());
+            payload.put("payeeAccountId", t.payeeAccountId());
+            payload.put("amountCents", t.amountCents());
+        } else {
+            payload.put("status", t.status().name());
+            payload.put("reason", t.failureReason());
+        }
+        EventEnvelope event = EventEnvelope.of(
+                t.status() == TransferStatus.COMPLETED ? "TransferCompleted" : "TransferFailed", id, payload);
         outbox.enqueue(KafkaConfig.PAYMENTS_EVENTS, id, event);
         log.info("saga {} on {} eventId={}", t.status(), cause.type(), cause.eventId());
     }

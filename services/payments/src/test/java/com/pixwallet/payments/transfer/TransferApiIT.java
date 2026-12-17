@@ -339,8 +339,11 @@ class TransferApiIT extends AbstractPaymentsIT {
         stubKey(toOther, other);
         stubKey(toA, a);
 
+        // created_at comes from the test clock: move it so the order is defined
         UUID t1 = transferId(post("/transfers", key(), body(a, toOther, 100)));
+        clock.advance(Duration.ofSeconds(1));
         UUID t2 = transferId(post("/transfers", key(), body(other, toA, 200)));
+        clock.advance(Duration.ofSeconds(1));
         UUID t3 = transferId(post("/transfers", key(), body(a, toOther, 300)));
 
         var page = httpGet("/transfers?accountId=" + a + "&limit=2");

@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -52,12 +53,14 @@ public class TransferRepository {
      * {@code limitWindow} is the night window reserved for it, or null when none was reserved.
      */
     public void insert(UUID id, String kind, UUID payer, UUID payee, long amountCents, UUID chargeId,
-                       LocalDate limitWindow, Duration retryAfter) {
+                       LocalDate limitWindow, Instant createdAt, Duration retryAfter) {
+        // created_at is the saga's business time (injected clock); next_attempt_at stays on DB time like lockDue
         jdbc.sql("""
                 INSERT INTO transfers(id, kind, payer_account_id, payee_account_id, amount_cents, charge_id,
-                                      limit_window, status, attempts, next_attempt_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'POST_REQUESTED', 1, now() + make_interval(secs => ?))""")
-                .params(id, kind, payer, payee, amountCents, chargeId, limitWindow, secs(retryAfter)).update();
+                                      limit_window, created_at, status, attempts, next_attempt_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'POST_REQUESTED', 1, now() + make_interval(secs => ?))""")
+                .params(id, kind, payer, payee, amountCents, chargeId, limitWindow,
+                        createdAt.atOffset(ZoneOffset.UTC), secs(retryAfter)).update();
     }
 
     /**

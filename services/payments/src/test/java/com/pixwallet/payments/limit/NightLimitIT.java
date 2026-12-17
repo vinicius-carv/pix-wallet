@@ -98,7 +98,8 @@ class NightLimitIT extends AbstractPaymentsIT {
         var replay = post("/transfers", key, body);
         assertThat(replay.status()).isEqualTo(422);
         assertThat(replay.body()).isEqualTo(first.body());
-        assertThat(reserved(payer)).isZero();
+        // the refusal rolls back the whole start transaction: not even an empty usage row is left
+        assertThat(usageRows(payer)).isZero();
     }
 
     @Test

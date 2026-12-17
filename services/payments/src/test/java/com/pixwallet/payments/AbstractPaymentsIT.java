@@ -65,6 +65,8 @@ public abstract class AbstractPaymentsIT {
         r.add("accounts.base-url", ACCOUNTS::baseUrl);
         r.add("saga.retry-after", () -> "200ms");
         r.add("saga.max-attempts", () -> "3");
+        // tests that move the clock run expiry explicitly via ChargeExpiryJob.runOnce()
+        r.add("charges.expiry.enabled", () -> "false");
     }
 
     /** Daytime (12:00 in Sao Paulo): no night limit unless a test moves the clock. */
@@ -84,10 +86,14 @@ public abstract class AbstractPaymentsIT {
     }
 
     protected static void stubAccount(UUID accountId, String type) {
+        stubAccount(accountId, type, "Test");
+    }
+
+    protected static void stubAccount(UUID accountId, String type, String holderName) {
         ACCOUNTS.stubFor(com.github.tomakehurst.wiremock.client.WireMock.get(
                         com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo("/accounts/" + accountId))
                 .willReturn(com.github.tomakehurst.wiremock.client.WireMock.okJson(
-                        "{\"accountId\":\"" + accountId + "\",\"holderName\":\"Test\",\"type\":\"" + type + "\"}")));
+                        TEST_JSON.writeValueAsString(Map.of("accountId", accountId, "holderName", holderName, "type", type)))));
     }
 
     /** Plays the ledger: publishes a reply on ledger.events. */
