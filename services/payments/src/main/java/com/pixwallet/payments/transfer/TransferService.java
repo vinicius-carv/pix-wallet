@@ -5,8 +5,13 @@ import com.pixwallet.messaging.outbox.OutboxWriter;
 import com.pixwallet.payments.idempotency.IdempotencyResult;
 import com.pixwallet.payments.idempotency.IdempotencyService;
 import com.pixwallet.payments.idempotency.StoredResponse;
+import com.pixwallet.payments.limit.NightLimitRepository;
+import com.pixwallet.payments.limit.NightWindow;
 import com.pixwallet.payments.saga.KafkaConfig;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -39,10 +44,16 @@ public class TransferService {
     private final TransactionTemplate tx;
     private final JsonMapper mapper;
     private final Duration retryAfter;
+    private final NightLimitRepository nightLimit;
+    private final Clock clock;
+    private final long nightLimitCents;
+    private final ZoneId nightLimitZone;
 
     public TransferService(IdempotencyService idempotency, AccountsClient accounts, TransferRepository transfers,
                            OutboxWriter outbox, TransactionTemplate tx, JsonMapper mapper,
-                           @Value("${saga.retry-after:5s}") Duration retryAfter) {
+                           @Value("${saga.retry-after:5s}") Duration retryAfter, NightLimitRepository nightLimit,
+                           Clock clock, @Value("${night-limit.cents}") long nightLimitCents,
+                           @Value("${night-limit.zone}") ZoneId nightLimitZone) {
         this.idempotency = idempotency;
         this.accounts = accounts;
         this.transfers = transfers;
@@ -50,6 +61,10 @@ public class TransferService {
         this.tx = tx;
         this.mapper = mapper;
         this.retryAfter = retryAfter;
+        this.nightLimit = nightLimit;
+        this.clock = clock;
+        this.nightLimitCents = nightLimitCents;
+        this.nightLimitZone = nightLimitZone;
     }
 
     public StoredResponse transfer(String key, JsonNode body) {
@@ -62,6 +77,9 @@ public class TransferService {
         long amount = body.path("amountCents").asLong();
 
         return idempotent(key, IdempotencyService.requestHash("POST", "/transfers", body), () -> {
+            var payerAccount = accounts.findAccount(payer);
+            if (payerAccount.isEmpty()) return store(key, error(404, "ACCOUNT_NOT_FOUND", "Payer account not found"));
+            boolean limited = "PERSON".equals(payerAccount.get().type());
             switch (accounts.resolve(pixKey)) {
                 case AccountsClient.Resolution.Rejected r -> {
                     log.info("PIX key {} not resolved: {}", mask(pixKey), r.body().path("code").asString());
@@ -69,7 +87,8 @@ public class TransferService {
                 }
                 case AccountsClient.Resolution.Found f when f.accountId().equals(payer) ->
                         { return store(key, error(422, "SAME_ACCOUNT", "Payer and payee are the same account")); }
-                case AccountsClient.Resolution.Found f -> { return start(key, "TRANSFER", payer, f.accountId(), amount); }
+                case AccountsClient.Resolution.Found f ->
+                        { return start(key, "TRANSFER", payer, f.accountId(), amount, null, limited); }
             }
         });
     }
@@ -83,8 +102,10 @@ public class TransferService {
 
         return idempotent(key, IdempotencyService.requestHash("POST", "/deposits", body), () -> {
             if (account.equals(CASH_IN)) return store(key, error(422, "SAME_ACCOUNT", "Cannot deposit into the system account"));
-            if (!accounts.accountExists(account)) return store(key, error(404, "ACCOUNT_NOT_FOUND", "Account not found"));
-            return start(key, "DEPOSIT", CASH_IN, account, amount);
+            if (accounts.findAccount(account).isEmpty()) {
+                return store(key, error(404, "ACCOUNT_NOT_FOUND", "Account not found"));
+            }
+            return start(key, "DEPOSIT", CASH_IN, account, amount, null, false);
         });
     }
 
@@ -138,25 +159,40 @@ public class TransferService {
         return response;
     }
 
-    private StoredResponse start(String key, String kind, UUID payer, UUID payee, long amount) {
+    /**
+     * Starts a saga. With {@code nightLimited} (a PERSON payer on a limited kind) and the clock inside a night
+     * window, the reservation commits with the saga row, its command and the stored response; a refused
+     * reservation stores 422 NIGHT_LIMIT_EXCEEDED and writes no saga.
+     */
+    private StoredResponse start(String key, String kind, UUID payer, UUID payee, long amount, UUID chargeId,
+                                 boolean nightLimited) {
         UUID id = UUID.randomUUID();
+        LocalDate window = nightLimited ? NightWindow.of(clock.instant(), nightLimitZone).orElse(null) : null;
         StoredResponse accepted = new StoredResponse(202, mapper.createObjectNode()
                 .put("transferId", id.toString()).put("status", TransferStatus.POST_REQUESTED.name()));
         MDC.put("saga_id", id.toString());
         MDC.put("transfer_id", id.toString());
         try {
-            tx.executeWithoutResult(s -> {
-                transfers.insert(id, kind, payer, payee, amount, retryAfter);
+            StoredResponse result = tx.execute(s -> {
+                if (window != null && !nightLimit.reserve(payer, window, amount, nightLimitCents)) {
+                    StoredResponse refused = error(422, "NIGHT_LIMIT_EXCEEDED",
+                            "Night limit exceeded for this account (20:00-06:00)");
+                    idempotency.complete(key, refused);
+                    return refused;
+                }
+                transfers.insert(id, kind, payer, payee, amount, chargeId, window, retryAfter);
                 // key = debit account: all commands touching one payer stay ordered on one partition
                 outbox.enqueue(KafkaConfig.LEDGER_COMMANDS, payer.toString(), postRequested(id, payer, payee, amount));
                 idempotency.complete(key, accepted);
+                return accepted;
             });
-            log.info("{} saga started amountCents={}", kind, amount);
+            if (result == accepted) log.info("{} saga started amountCents={} nightWindow={}", kind, amount, window);
+            else log.info("{} refused: night limit exceeded amountCents={} nightWindow={}", kind, amount, window);
+            return result;
         } finally {
             MDC.remove("saga_id");
             MDC.remove("transfer_id");
         }
-        return accepted;
     }
 
     private static UUID uuid(JsonNode body, String field) {

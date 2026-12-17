@@ -18,8 +18,8 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * Applies ledger outcomes to sagas. Inbox dedupe, the conditional status update and the outgoing event
- * commit together; the offset is committed only after that transaction.
+ * Applies ledger outcomes to sagas. Inbox dedupe, the conditional status update, its side effects
+ * (compensation) and the outgoing event commit together; the offset is committed only after that transaction.
  */
 @Component
 public class LedgerEventListener {
@@ -31,14 +31,16 @@ public class LedgerEventListener {
     private final Inbox inbox;
     private final TransactionTemplate tx;
     private final JsonMapper mapper;
+    private final SagaSideEffects sideEffects;
 
-    public LedgerEventListener(
-            TransferRepository transfers, OutboxWriter outbox, Inbox inbox, TransactionTemplate tx, JsonMapper mapper) {
+    public LedgerEventListener(TransferRepository transfers, OutboxWriter outbox, Inbox inbox, TransactionTemplate tx,
+                               JsonMapper mapper, SagaSideEffects sideEffects) {
         this.transfers = transfers;
         this.outbox = outbox;
         this.inbox = inbox;
         this.tx = tx;
         this.mapper = mapper;
+        this.sideEffects = sideEffects;
     }
 
     @KafkaListener(topics = KafkaConfig.LEDGER_EVENTS, groupId = "payments")
@@ -70,7 +72,10 @@ public class LedgerEventListener {
                     return;
                 }
                 transfers.finish(sagaId, target, reason).ifPresentOrElse(
-                        t -> emit(t, env),
+                        t -> {
+                            sideEffects.onTerminal(t);
+                            emit(t, env);
+                        },
                         () -> log.info("ledger event {} ignored: saga unknown or already terminal eventId={}",
                                 env.type(), env.eventId()));
             });

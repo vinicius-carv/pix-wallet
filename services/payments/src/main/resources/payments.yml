@@ -26,3 +26,6 @@ saga:
   retry-after: 5s
   max-attempts: 3
 logging.structured.format.console: ecs
+night-limit:
+  cents: 100000
+  zone: America/Sao_Paulo

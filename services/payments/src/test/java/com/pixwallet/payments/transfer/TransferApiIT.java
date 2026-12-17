@@ -6,16 +6,21 @@ import static com.github.tomakehurst.wiremock.client.WireMock.getRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.okJson;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 import com.github.tomakehurst.wiremock.http.Fault;
+import com.pixwallet.messaging.EventEnvelope;
 import com.pixwallet.payments.AbstractPaymentsIT;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.web.client.RestClient;
 
 class TransferApiIT extends AbstractPaymentsIT {
 
@@ -32,6 +37,13 @@ class TransferApiIT extends AbstractPaymentsIT {
     static void stubKey(String pixKey, UUID accountId) {
         ACCOUNTS.stubFor(get(urlPathEqualTo(path(pixKey)))
                 .willReturn(okJson("{\"accountId\":\"" + accountId + "\",\"holderNameMasked\":\"A** S****\"}")));
+    }
+
+    /** A payer that accounts knows as a PERSON account. */
+    static UUID person() {
+        UUID id = UUID.randomUUID();
+        stubAccount(id);
+        return id;
     }
 
     static Map<String, Object> body(UUID payer, String pixKey, long cents) {
@@ -55,7 +67,7 @@ class TransferApiIT extends AbstractPaymentsIT {
 
     @Test
     void createTransferEmitsPostCommand() {
-        UUID payer = UUID.randomUUID(), payee = UUID.randomUUID();
+        UUID payer = person(), payee = UUID.randomUUID();
         String pix = pixKey();
         stubKey(pix, payee);
 
@@ -83,7 +95,7 @@ class TransferApiIT extends AbstractPaymentsIT {
 
     @Test
     void retriedRequestOneTransfer() {
-        UUID payer = UUID.randomUUID(), payee = UUID.randomUUID();
+        UUID payer = person(), payee = UUID.randomUUID();
         String pix = pixKey(), k = key();
         stubKey(pix, payee);
 
@@ -103,7 +115,7 @@ class TransferApiIT extends AbstractPaymentsIT {
 
     @Test
     void sameKeyDifferentBody() {
-        UUID payer = UUID.randomUUID();
+        UUID payer = person();
         String pix = pixKey(), k = key();
         stubKey(pix, UUID.randomUUID());
 
@@ -117,7 +129,7 @@ class TransferApiIT extends AbstractPaymentsIT {
 
     @Test
     void invalidAmounts() {
-        UUID payer = UUID.randomUUID();
+        UUID payer = person();
         String pix = pixKey(), k = key();
         stubKey(pix, UUID.randomUUID());
 
@@ -133,7 +145,7 @@ class TransferApiIT extends AbstractPaymentsIT {
 
     @Test
     void sameAccount() {
-        UUID payer = UUID.randomUUID();
+        UUID payer = person();
         String pix = pixKey(), k = key();
         stubKey(pix, payer);
 
@@ -149,7 +161,7 @@ class TransferApiIT extends AbstractPaymentsIT {
 
     @Test
     void unknownKeyReplays404() {
-        UUID payer = UUID.randomUUID();
+        UUID payer = person();
         String pix = pixKey(), k = key();
         ACCOUNTS.stubFor(get(urlPathEqualTo(path(pix))).willReturn(aResponse().withStatus(404)
                 .withHeader("Content-Type", "application/json")
@@ -172,7 +184,7 @@ class TransferApiIT extends AbstractPaymentsIT {
 
     @Test
     void accountsDownIs503AndRetryable() {
-        UUID payer = UUID.randomUUID(), payee = UUID.randomUUID();
+        UUID payer = person(), payee = UUID.randomUUID();
         String pix = pixKey(), k = key();
         ACCOUNTS.stubFor(get(urlPathEqualTo(path(pix)))
                 .willReturn(aResponse().withFault(Fault.CONNECTION_RESET_BY_PEER)));
@@ -189,7 +201,7 @@ class TransferApiIT extends AbstractPaymentsIT {
 
     @Test
     void accountsServerErrorIs503() {
-        UUID payer = UUID.randomUUID();
+        UUID payer = person();
         String pix = pixKey();
         ACCOUNTS.stubFor(get(urlPathEqualTo(path(pix))).willReturn(aResponse().withStatus(500)));
 
@@ -200,7 +212,7 @@ class TransferApiIT extends AbstractPaymentsIT {
 
     @Test
     void unrecognised4xxIs503AndRetryable() {
-        UUID payer = UUID.randomUUID(), payee = UUID.randomUUID();
+        UUID payer = person(), payee = UUID.randomUUID();
         String pix = pixKey(), k = key();
         // e.g. a wrong base URL: a route 404 with no error code says nothing about the key
         ACCOUNTS.stubFor(get(urlPathEqualTo(path(pix))).willReturn(aResponse().withStatus(404)));
@@ -216,7 +228,7 @@ class TransferApiIT extends AbstractPaymentsIT {
 
     @Test
     void missingIdempotencyKey() {
-        UUID payer = UUID.randomUUID();
+        UUID payer = person();
         String pix = pixKey();
         stubKey(pix, UUID.randomUUID());
 
@@ -295,5 +307,115 @@ class TransferApiIT extends AbstractPaymentsIT {
     @Test
     void unknownTransferIs404() {
         assertThat(httpGet("/transfers/" + UUID.randomUUID()).status()).isEqualTo(404);
+    }
+    @Test
+    void unknownPayerIs404() {
+        UUID payer = UUID.randomUUID();
+        String pix = pixKey(), k = key();
+        stubKey(pix, UUID.randomUUID());
+        ACCOUNTS.stubFor(get(urlPathEqualTo("/accounts/" + payer)).willReturn(aResponse().withStatus(404)
+                .withHeader("Content-Type", "application/json")
+                .withBody("{\"code\":\"ACCOUNT_NOT_FOUND\",\"message\":\"Account not found\"}")));
+
+        var first = post("/transfers", k, body(payer, pix, 500));
+        assertThat(first.status()).isEqualTo(404);
+        assertThat(first.body().path("code").asString()).isEqualTo("ACCOUNT_NOT_FOUND");
+        var replay = post("/transfers", k, body(payer, pix, 500));
+        assertThat(replay.status()).isEqualTo(404);
+        assertThat(replay.body()).isEqualTo(first.body());
+        ACCOUNTS.verify(1, getRequestedFor(urlPathEqualTo("/accounts/" + payer)));
+        assertThat(transfersFor(payer)).isZero();
+    }
+
+    UUID transferId(Http res) {
+        assertThat(res.status()).isEqualTo(202);
+        return UUID.fromString(res.body().path("transferId").asString());
+    }
+
+    @Test
+    void historyListsBothSidesNewestFirst() {
+        UUID a = person(), other = person();
+        String toOther = pixKey(), toA = pixKey();
+        stubKey(toOther, other);
+        stubKey(toA, a);
+
+        UUID t1 = transferId(post("/transfers", key(), body(a, toOther, 100)));
+        UUID t2 = transferId(post("/transfers", key(), body(other, toA, 200)));
+        UUID t3 = transferId(post("/transfers", key(), body(a, toOther, 300)));
+
+        var page = httpGet("/transfers?accountId=" + a + "&limit=2");
+        assertThat(page.status()).isEqualTo(200);
+        assertThat(page.body().valueStream().map(n -> n.path("transferId").asString()).toList())
+                .containsExactly(t3.toString(), t2.toString());
+        var item = page.body().get(1);
+        assertThat(item.path("kind").asString()).isEqualTo("TRANSFER");
+        assertThat(item.path("payerAccountId").asString()).isEqualTo(other.toString());
+        assertThat(item.path("payeeAccountId").asString()).isEqualTo(a.toString());
+        assertThat(item.path("amountCents").asLong()).isEqualTo(200);
+        assertThat(item.path("terminal").asBoolean()).isFalse();
+        assertThat(item.has("chargeId")).isTrue();
+
+        var next = httpGet("/transfers?accountId=" + a + "&limit=2&before=" + t2);
+        assertThat(next.body().valueStream().map(n -> n.path("transferId").asString()).toList())
+                .containsExactly(t1.toString());
+        // default limit (20) covers all three
+        assertThat(httpGet("/transfers?accountId=" + a).body().size()).isEqualTo(3);
+
+        for (String bad : new String[] {"limit=0", "limit=51", "limit=abc", "before=nope"}) {
+            var res = httpGet("/transfers?accountId=" + a + "&" + bad);
+            assertThat(res.status()).as(bad).isEqualTo(400);
+            assertThat(res.body().path("code").asString()).as(bad).isEqualTo("INVALID_REQUEST");
+        }
+        for (String bad : new String[] {"/transfers", "/transfers?accountId=nope"}) {
+            var res = httpGet(bad);
+            assertThat(res.status()).as(bad).isEqualTo(400);
+            assertThat(res.body().path("code").asString()).as(bad).isEqualTo("INVALID_REQUEST");
+        }
+    }
+
+    @Test
+    void terminalFlag() throws Exception {
+        UUID payer = person(), payee = UUID.randomUUID();
+        String pix = pixKey();
+        stubKey(pix, payee);
+        UUID id = transferId(post("/transfers", key(), body(payer, pix, 500)));
+
+        var view = httpGet("/transfers/" + id);
+        assertThat(view.body().path("status").asString()).isEqualTo("POST_REQUESTED");
+        assertThat(view.body().path("terminal").asBoolean()).isFalse();
+
+        publish(EventEnvelope.of("LedgerPosted", id.toString(), Map.of("sagaId", id, "postingId", UUID.randomUUID())));
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+            var done = httpGet("/transfers/" + id).body();
+            assertThat(done.path("status").asString()).isEqualTo("COMPLETED");
+            assertThat(done.path("terminal").asBoolean()).isTrue();
+        });
+    }
+
+    /** The web client is thin: every client mistake gets a {code, message} body, never a 500. */
+    @Test
+    void clientMistakesGetCodedErrors() {
+        var rest = RestClient.create("http://localhost:" + port);
+        record Case(int status, String code, Http res) {}
+        var cases = List.of(
+                new Case(400, "INVALID_REQUEST", httpGet("/transfers/not-a-uuid")),
+                new Case(404, "NOT_FOUND", httpGet("/no-such-route")),
+                new Case(400, "INVALID_REQUEST", post("/transfers", key(), "not json")),
+                new Case(400, "INVALID_REQUEST", rest.post().uri("/transfers").header("Idempotency-Key", key())
+                        .contentType(MediaType.APPLICATION_JSON).body("{bad")
+                        .exchange((req, res) -> toHttp(res))),
+                new Case(415, "UNSUPPORTED_MEDIA_TYPE", rest.post().uri("/transfers").header("Idempotency-Key", key())
+                        .contentType(MediaType.TEXT_PLAIN).body("x").exchange((req, res) -> toHttp(res))),
+                new Case(405, "METHOD_NOT_ALLOWED", rest.delete().uri("/transfers/" + UUID.randomUUID())
+                        .exchange((req, res) -> toHttp(res))));
+        for (var c : cases) {
+            assertThat(c.res().status()).as(c.code()).isEqualTo(c.status());
+            assertThat(c.res().body().path("code").asString()).as(c.code()).isEqualTo(c.code());
+            assertThat(c.res().body().path("message").isString()).isTrue();
+        }
+    }
+
+    static Http toHttp(org.springframework.http.client.ClientHttpResponse res) throws java.io.IOException {
+        return toHttp(res.getStatusCode().value(), res.getBody().readAllBytes());
     }
 }

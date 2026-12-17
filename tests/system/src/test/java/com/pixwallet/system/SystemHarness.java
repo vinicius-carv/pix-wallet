@@ -80,6 +80,8 @@ public final class SystemHarness {
             case LEDGER -> LedgerApplication.class;
             case PAYMENTS -> {
                 props.add("accounts.base-url=" + baseUrl(Service.ACCOUNTS));
+                // slice 1 tests reserve before the ledger answers: keep the night limit out of their way at any hour
+                props.add("night-limit.cents=10000000000");
                 yield PaymentsApplication.class;
             }
         };
