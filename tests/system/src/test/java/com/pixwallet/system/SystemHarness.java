@@ -12,6 +12,8 @@ import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.testcontainers.DockerClientFactory;
@@ -122,6 +124,49 @@ public final class SystemHarness {
     public static Client payments() { return new Client(Service.PAYMENTS); }
 
     public static Client ledger() { return new Client(Service.LEDGER); }
+
+    // ---- charge helpers ----
+
+    /** Creates a MERCHANT account with a random valid CNPJ and returns its id. */
+    public static String createMerchant(String name) {
+        Http r = accounts().post("/accounts", Map.of("holderName", name, "type", "MERCHANT", "cnpj", cnpj()));
+        if (r.status() != 201) throw new IllegalStateException("create merchant: " + r.body());
+        return r.body().path("accountId").asString();
+    }
+
+    public static Http createCharge(String merchantId, long cents) {
+        return payments().post("/charges", UUID.randomUUID().toString(),
+                Map.of("merchantAccountId", merchantId, "amountCents", cents, "description", "system test"));
+    }
+
+    public static Http pay(String payerId, String brCode) {
+        return payments().post("/charge-payments", UUID.randomUUID().toString(),
+                Map.of("payerAccountId", payerId, "brCode", brCode));
+    }
+
+    public static Http refund(String chargeId, long cents) {
+        return payments().post("/charges/" + chargeId + "/refunds", UUID.randomUUID().toString(),
+                Map.of("amountCents", cents));
+    }
+
+    public static String chargeStatus(String chargeId) {
+        return payments().get("/charges/" + chargeId).body().path("status").asString();
+    }
+
+    /** Random valid CNPJ: 8 random digits, branch 0001, then the two check digits. */
+    public static String cnpj() {
+        String base = String.format("%08d", ThreadLocalRandom.current().nextInt(100_000_000)) + "0001";
+        int d1 = cnpjDigit(base, new int[] {5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2});
+        int d2 = cnpjDigit(base + d1, new int[] {6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2});
+        return base + d1 + d2;
+    }
+
+    private static int cnpjDigit(String digits, int[] weights) {
+        int sum = 0;
+        for (int i = 0; i < weights.length; i++) sum += (digits.charAt(i) - '0') * weights[i];
+        int r = sum % 11;
+        return r < 2 ? 0 : 11 - r;
+    }
 
     private static synchronized String baseUrl(Service s) {
         var ctx = RUNNING.get(s);
