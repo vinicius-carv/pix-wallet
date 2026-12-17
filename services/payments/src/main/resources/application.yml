@@ -4,10 +4,25 @@ spring:
     url: ${PAYMENTS_DB_URL:jdbc:postgresql://localhost:5432/payments}
     username: ${DB_USER:pix}
     password: ${DB_PASSWORD:pix}
+  flyway.locations: classpath:db/migration,classpath:db/messaging
   data.redis:
     host: ${REDIS_HOST:localhost}
     port: ${REDIS_PORT:6379}
     timeout: 500ms
     connect-timeout: 500ms
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:9092}
+    consumer:
+      group-id: payments
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
 idempotency.stale-after: 30s
+accounts.base-url: ${ACCOUNTS_BASE_URL:http://localhost:8081}
+saga:
+  retry-after: 5s
+  max-attempts: 3
 logging.structured.format.console: ecs
