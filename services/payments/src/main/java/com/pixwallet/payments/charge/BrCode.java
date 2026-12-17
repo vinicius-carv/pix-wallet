@@ -13,7 +13,7 @@ public final class BrCode {
     static final String GUI = "br.gov.bcb.pix";
     static final String URL_PREFIX = "pix.pixwallet.local/c/";
     private static final int MAX_LENGTH = 512;
-    private static final Pattern AMOUNT = Pattern.compile("\\d{1,13}\\.\\d{2}");
+    private static final Pattern AMOUNT = Pattern.compile("\\d{1,12}\\.\\d{2}");
     private static final Pattern UUID_RE =
             Pattern.compile("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
 
@@ -77,7 +77,9 @@ public final class BrCode {
             String id = s.substring(pos, pos + 2);
             String len = s.substring(pos + 2, pos + 4);
             if (!digits(id) || !digits(len)) throw new InvalidBrCodeException("non-digit TLV header");
-            int end = pos + 4 + Integer.parseInt(len);
+            int n = Integer.parseInt(len);
+            if (n == 0) throw new InvalidBrCodeException("empty TLV value");
+            int end = pos + 4 + n;
             if (end > s.length()) throw new InvalidBrCodeException("TLV length out of range");
             if (out.put(id, s.substring(pos + 4, end)) != null) throw new InvalidBrCodeException("duplicate field");
             if (id.equals("63") && end != s.length()) throw new InvalidBrCodeException("CRC not last");

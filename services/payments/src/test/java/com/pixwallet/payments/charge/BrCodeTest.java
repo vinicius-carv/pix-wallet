@@ -9,6 +9,8 @@ import com.google.zxing.client.j2se.BufferedImageLuminanceSource;
 import com.google.zxing.common.HybridBinarizer;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Locale;
 import java.util.Random;
 import java.util.UUID;
 import javax.imageio.ImageIO;
@@ -23,7 +25,112 @@ class BrCodeTest {
 
     private static String withCrc(String body) {
         String p = body + "6304";
-        return p + String.format("%04X", Crc16.ccittFalse(p.getBytes(StandardCharsets.US_ASCII)));
+        return p + String.format(Locale.ROOT, "%04X", Crc16.ccittFalse(p.getBytes(StandardCharsets.US_ASCII)));
+    }
+
+    private static String tlv(String id, String v) {
+        return id + String.format(Locale.ROOT, "%02d", v.length()) + v;
+    }
+
+    private static String acct(String gui, String url) {
+        return tlv("26", tlv("00", gui) + tlv("25", url));
+    }
+
+    private static final String ACCT = acct("br.gov.bcb.pix", "pix.pixwallet.local/c/" + ID);
+
+    /** Top-level body from raw field strings, with a correct trailing CRC. */
+    private static String build(String... fields) {
+        return withCrc(String.join("", fields));
+    }
+
+    private static String withAmount(String amount) {
+        return build(tlv("00", "01"), ACCT, tlv("54", amount));
+    }
+
+    private static void invalid(String payload) {
+        assertThatThrownBy(() -> BrCode.parse(payload)).isInstanceOf(BrCode.InvalidBrCodeException.class);
+    }
+
+    @Test
+    void sanityOfHelpers() {
+        assertThat(BrCode.parse(withAmount("1.00")).amountCents()).isEqualTo(100);
+    }
+
+    @Test
+    void rejectsBadUrl() {
+        invalid(build(tlv("00", "01"), acct("br.gov.bcb.pix", "pix.evil.example.com/c/" + ID), tlv("54", "1.00")));
+        invalid(build(tlv("00", "01"), acct("br.gov.bcb.pix", "pix.pixwallet.local/c/" + ID + "/extra"), tlv("54", "1.00")));
+        invalid(build(tlv("00", "01"), acct("br.gov.bcb.pix", "pix.pixwallet.local/c/not-a-uuid"), tlv("54", "1.00")));
+        invalid(build(tlv("00", "01"), acct("br.gov.bcb.pix", "pix.pixwallet.local/c/"), tlv("54", "1.00")));
+    }
+
+    @Test
+    void rejectsMissingMandatoryFields() {
+        invalid(build(ACCT, tlv("54", "1.00")));                       // no 00
+        invalid(build(tlv("00", "01"), tlv("54", "1.00")));            // no 26
+        invalid(tlv("00", "01") + ACCT + tlv("54", "1.00"));           // no 63 at all
+        invalid(build(tlv("00", "01"), ACCT));                         // no 54
+    }
+
+    @Test
+    void rejectsStructuralProblems() {
+        String ok = tlv("00", "01") + ACCT + tlv("54", "1.00");
+        invalid(withCrc(ok + tlv("63", "ABCD")));                      // duplicate 63, first not last
+    }
+
+    @Test
+    void rejectsTlvHeaderProblems() {
+        String ok = tlv("00", "01") + ACCT + tlv("54", "1.00");
+        invalid(build(ok, "5800"));                                    // LEN 00
+        invalid(build(ok, "AB02XY"));                                  // non-digit ID
+        invalid(build(ok, "580X"));                                    // non-digit LEN
+        invalid(build(ok, "9999"));                                    // length past the end
+        invalid(build(ok, "5810BR"));                                  // length past the end
+        invalid(build(ok, "58"));                                      // truncated header
+    }
+
+    @Test
+    void rejectsMalformedNestedAccount() {
+        String pre = tlv("00", "01");
+        invalid(build(pre, tlv("26", "00"), tlv("54", "1.00")));
+        invalid(build(pre, tlv("26", "0014br.gov.bcb.pix" + "2599"), tlv("54", "1.00")));
+        invalid(build(pre, tlv("26", tlv("00", "br.gov.bcb.pix")), tlv("54", "1.00")));
+        invalid(build(pre, tlv("26", tlv("25", "pix.pixwallet.local/c/" + ID)), tlv("54", "1.00")));
+        invalid(build(pre, tlv("26", "ZZ04abcd"), tlv("54", "1.00")));
+    }
+
+    @Test
+    void rejectsBadAmounts() {
+        for (String a : List.of("99999999999999.99", "9999999999999.99", "+1.00", "-1.00", "1.234", "1.0", "1", ".50", "1,00", "")) {
+            invalid(withAmount(a));
+        }
+        assertThat(BrCode.parse(withAmount("999999999999.99")).amountCents()).isEqualTo(99_999_999_999_999L);
+    }
+
+    @Test
+    void fuzzTlvLayerWithValidCrc() {
+        String p = valid();
+        String body = p.substring(0, p.length() - 8);
+        Random r = new Random(7);
+        String alphabet = "0123456789ABCDEFxyz.*/- ";
+        for (int n = 0; n < 2_000; n++) {
+            StringBuilder sb = new StringBuilder(body);
+            for (int k = 0, ops = 1 + r.nextInt(3); k < ops && sb.length() > 0; k++) {
+                int pos = r.nextInt(sb.length());
+                switch (r.nextInt(3)) {
+                    case 0 -> sb.setCharAt(pos, alphabet.charAt(r.nextInt(alphabet.length())));
+                    case 1 -> sb.deleteCharAt(pos);
+                    default -> sb.insert(pos, alphabet.charAt(r.nextInt(alphabet.length())));
+                }
+            }
+            try {
+                BrCode.Parsed parsed = BrCode.parse(withCrc(sb.toString()));
+                assertThat(parsed.chargeId()).isNotNull();
+                assertThat(parsed.amountCents()).isBetween(0L, 99_999_999_999_999L);
+            } catch (BrCode.InvalidBrCodeException expected) {
+                // fine
+            }
+        }
     }
 
     @Test
@@ -48,9 +155,6 @@ class BrCodeTest {
         assertThatThrownBy(() -> BrCode.parse("hello")).isInstanceOf(BrCode.InvalidBrCodeException.class);
         String body = p.substring(0, p.length() - 8).replace("br.gov.bcb.pix", "br.gov.bcb.pax");
         assertThatThrownBy(() -> BrCode.parse(withCrc(body))).isInstanceOf(BrCode.InvalidBrCodeException.class);
-        String badUrl = p.substring(0, p.length() - 8).replace("pix.pixwallet.local", "pix.evil.example.com");
-        // lengths changed, so fix 26/25 lengths by building from scratch is unnecessary: any change must be rejected
-        assertThatThrownBy(() -> BrCode.parse(withCrc(badUrl))).isInstanceOf(BrCode.InvalidBrCodeException.class);
         assertThatThrownBy(() -> BrCode.parse("x".repeat(513))).isInstanceOf(BrCode.InvalidBrCodeException.class);
         assertThatThrownBy(() -> BrCode.parse(null)).isInstanceOf(BrCode.InvalidBrCodeException.class);
     }
