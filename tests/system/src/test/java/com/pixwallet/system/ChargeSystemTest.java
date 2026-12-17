@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.function.Function;
 import java.util.stream.IntStream;
@@ -66,9 +67,14 @@ class ChargeSystemTest {
         List<Http> res = parallel(2, i -> pay(i == 0 ? p1 : p2, c.brCode));
 
         assertThat(res.stream().map(Http::status)).containsExactlyInAnyOrder(202, 409);
+        Http loserRes = res.stream().filter(r -> r.status() == 409).findFirst().orElseThrow();
+        assertThat(loserRes.body().path("code").asString()).isEqualTo("CHARGE_NOT_PAYABLE");
+        String winner = res.get(0).status() == 202 ? p1 : p2;
+        String loser = winner.equals(p1) ? p2 : p1;
         awaitCharge(c.id, "PAID", 30);
         awaitBalance(merchant, 5_000);
-        assertThat(balance(p1) + balance(p2)).isEqualTo(35_000);
+        awaitBalance(winner, 15_000);
+        awaitBalance(loser, 20_000);
     }
 
     @Test
@@ -85,11 +91,19 @@ class ChargeSystemTest {
         List<String> accepted = res.stream().filter(r -> r.status() == 202)
                 .map(r -> r.body().path("transferId").asString()).toList();
         assertThat(accepted).hasSize(3);
+        res.stream().filter(r -> r.status() != 202).forEach(r -> {
+            assertThat(r.status()).isEqualTo(422);
+            assertThat(r.body().path("code").asString()).isEqualTo("REFUND_EXCEEDS_PAID");
+        });
+        assertThat(res.stream().filter(r -> r.status() == 422)).hasSize(7);
 
         await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(300)).untilAsserted(() ->
                 assertThat(accepted).allSatisfy(id -> assertThat(transferStatus(id)).isEqualTo("COMPLETED")));
         awaitBalance(merchant, 1_000);
         awaitBalance(payer, 50_000 - 10_000 + 9_000);
+        var ch = payments().get("/charges/" + c.id).body();
+        assertThat(ch.path("refundedCents").asLong()).isEqualTo(9_000);
+        assertThat(ch.path("refundableCents").asLong()).isEqualTo(1_000);
     }
 
     @Test
@@ -115,7 +129,12 @@ class ChargeSystemTest {
         Http r = refund(c.id, 5_000);
         assertThat(r.status()).as("refund: %s", r.body()).isEqualTo(202);
         awaitTransfer(r.body().path("transferId").asString(), "REJECTED_FUNDS");
-        assertThat(payments().get("/charges/" + c.id).body().path("refundedCents").asLong()).isZero();
+        await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(200)).untilAsserted(() ->
+                assertThat(payments().get("/charges/" + c.id).body().path("refundedCents").asLong()).isZero());
+        assertThat(chargeStatus(c.id)).isEqualTo("PAID");
+        assertThat(balance(merchant)).isZero();
+        assertThat(balance(other)).isEqualTo(10_000);
+        assertThat(balance(payer)).isEqualTo(10_000);
     }
 
     // ---- helpers ----
@@ -165,9 +184,23 @@ class ChargeSystemTest {
     }
 
     private static <T> List<T> parallel(int n, Function<Integer, T> call) {
+        var start = new CountDownLatch(1);
         try (var pool = Executors.newFixedThreadPool(n)) {
             var futures = IntStream.range(0, n)
-                    .mapToObj(i -> CompletableFuture.supplyAsync(() -> call.apply(i), pool)).toList();
+                    .mapToObj(i -> CompletableFuture.supplyAsync(() -> {
+                        try {
+                            start.await();
+                        } catch (InterruptedException e) {
+                            throw new IllegalStateException(e);
+                        }
+                        return call.apply(i);
+                    }, pool)).toList();
+            try {
+                Thread.sleep(300); // let every worker park on the latch
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+            start.countDown();
             return futures.stream().map(CompletableFuture::join).toList();
         }
     }
