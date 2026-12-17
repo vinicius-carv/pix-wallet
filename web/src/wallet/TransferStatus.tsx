@@ -38,5 +38,7 @@ export function TransferStatus({ transferId, onTerminal }: { transferId: string;
   if (!t?.terminal) {
     return <p>{reconnecting ? 'Reconectando…' : `Acompanhando transferência ${transferId}...`}</p>
   }
-  return <p>{statusLabel(t.status)}{t.failureReason ? ` - ${codeLabel(t.failureReason)}` : ''}</p>
+  const status = statusLabel(t.status)
+  const reason = t.failureReason ? codeLabel(t.failureReason) : null
+  return <p>{status}{reason && reason !== status ? ` - ${reason}` : ''}</p>
 }

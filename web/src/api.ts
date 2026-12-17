@@ -10,6 +10,10 @@ export type Transfer = {
   transferId: string; kind: string; status: string; terminal: boolean; amountCents: number
   payerAccountId: string; payeeAccountId: string; chargeId: string | null; failureReason: string | null; createdAt: string
 }
+export type Charge = {
+  chargeId: string; merchantAccountId: string; amountCents: number; description: string; status: string
+  expiresAt: string; refundedCents: number; refundableCents: number; brCode: string; paidByAccountId: string | null
+}
 export type Accepted = { transferId: string; status: string; chargeId?: string }
 
 async function call<T>(base: string, path: string, init: { method?: string; body?: unknown; key?: string } = {}): Promise<T> {
@@ -30,10 +34,12 @@ async function call<T>(base: string, path: string, init: { method?: string; body
 
 const post = <T>(base: string, path: string, body: unknown, key?: string) => call<T>(base, path, { method: 'POST', body, key })
 
-export const listAccounts = () => call<Account[]>('accounts', '/accounts')
+export const listAccounts = () => call<Account[] | null>('accounts', '/accounts').then((r) => r ?? [])
 export const createPerson = (holderName: string, cpf: string) =>
   post<Account>('accounts', '/accounts', { holderName, type: 'PERSON', cpf })
-export const listPixKeys = (accountId: string) => call<PixKey[]>('accounts', `/accounts/${accountId}/pix-keys`)
+export const createMerchant = (holderName: string, cnpj: string) =>
+  post<Account>('accounts', '/accounts', { holderName, type: 'MERCHANT', cnpj })
+export const listPixKeys = (accountId: string) => call<PixKey[] | null>('accounts', `/accounts/${accountId}/pix-keys`).then((r) => r ?? [])
 export const registerPixKey = (accountId: string, type: string, value: string) =>
   post<unknown>('accounts', `/accounts/${accountId}/pix-keys`, { type, value })
 
@@ -48,4 +54,12 @@ export const payCharge = (payerAccountId: string, brCode: string, key: string) =
   post<Accepted>('payments', '/charge-payments', { payerAccountId, brCode }, key)
 export const getTransfer = (id: string) => call<Transfer>('payments', `/transfers/${id}`)
 export const listTransfers = (accountId: string, before?: string) =>
-  call<Transfer[]>('payments', `/transfers?accountId=${accountId}&limit=20${before ? `&before=${before}` : ''}`)
+  call<Transfer[] | null>('payments', `/transfers?accountId=${accountId}&limit=20${before ? `&before=${before}` : ''}`).then((r) => r ?? [])
+
+// Numeric fields are sent as typed; text that is not a number goes as null and the backend answers.
+export const createCharge = (merchantAccountId: string, amountCents: number | null, description: string, expiresInMinutes: number | null | undefined, key: string) =>
+  post<Charge>('payments', '/charges', { merchantAccountId, amountCents, description, expiresInMinutes }, key)
+export const listCharges = (merchantAccountId: string) =>
+  call<Charge[] | null>('payments', `/charges?merchantAccountId=${merchantAccountId}`).then((r) => r ?? [])
+export const refundCharge = (chargeId: string, amountCents: number | null, key: string) =>
+  post<Accepted>('payments', `/charges/${chargeId}/refunds`, { amountCents }, key)

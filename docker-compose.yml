@@ -90,3 +90,12 @@ services:
       redis: { condition: service_healthy }
       accounts: { condition: service_healthy }
     healthcheck: *app-health
+
+  web:
+    build: { context: ., dockerfile: web/Dockerfile }
+    profiles: [core]
+    ports: ["127.0.0.1:8080:80"]
+    depends_on:
+      accounts: { condition: service_healthy }
+      payments: { condition: service_healthy }
+      ledger: { condition: service_healthy }

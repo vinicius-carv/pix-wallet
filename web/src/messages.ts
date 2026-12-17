@@ -7,6 +7,8 @@ const CODES: Record<string, string> = {
   NIGHT_LIMIT_EXCEEDED: 'Limite noturno de R$ 1.000,00 atingido',
   CHARGE_NOT_PAYABLE: 'Cobrança não está mais disponível para pagamento',
   INVALID_BR_CODE: 'Código PIX inválido',
+  CHARGE_NOT_REFUNDABLE: 'Cobrança não pode ser devolvida',
+  REFUND_EXCEEDS_PAID: 'Devolução maior que o valor pago',
   PIX_KEY_NOT_FOUND: 'Chave PIX não encontrada',
 }
 
@@ -19,6 +21,10 @@ const STATUSES: Record<string, string> = {
   COMPLETED: 'Concluída',
   REJECTED_FUNDS: 'Saldo insuficiente',
   FAILED: 'Falhou',
+  PENDING: 'Pendente',
+  PAYING: 'Pagando',
+  PAID: 'Paga',
+  EXPIRED: 'Expirada',
 }
 
 export const statusLabel = (s: string) => STATUSES[s] ?? s
