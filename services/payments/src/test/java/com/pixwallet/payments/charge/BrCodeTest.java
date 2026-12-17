@@ -79,11 +79,13 @@ class BrCodeTest {
 
     @Test
     void rejectsMissingMandatoryFields() {
-        invalid(build(ACCT, tlv("54", "1.00")));                       // no 00
-        invalid(build(tlv("00", "01"), tlv("54", "1.00")));            // no 26
-        // 63 is only reachable as the CRC tail: a payload without it is "missing CRC" by construction
+        invalid(build(ACCT, tlv("54", "1.00")), "missing field 00");
+        invalid(build(tlv("00", "01"), tlv("54", "1.00")), "missing field 26");
+        invalid(build(tlv("00", "01"), ACCT), "missing field 54");
+        // field 59 (LEN 10) swallows AB + the 6304xxxx tail, so 63 is never stored although the CRC is valid
+        invalid(withCrc(tlv("00", "01") + ACCT + tlv("54", "1.00") + "5910AB"), "missing field 63");
+        // no 6304 tail at all is reported as a missing CRC
         invalid(tlv("00", "01") + ACCT + tlv("54", "1.00"), "missing CRC");
-        invalid(build(tlv("00", "01"), ACCT));                         // no 54
     }
 
     @Test
