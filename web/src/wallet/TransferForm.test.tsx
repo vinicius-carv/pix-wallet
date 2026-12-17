@@ -51,3 +51,26 @@ describe('TransferForm', () => {
     expect(await screen.findByText('Limite noturno de R$ 1.000,00 atingido')).toBeInTheDocument()
   })
 })
+
+describe('TransferForm idempotency keys', () => {
+  it('a successful submission and an edit each produce a new key', async () => {
+    const calls = mockFetch((url) => (url.includes('/transfers/') ? json(200, { transferId: 't1', status: 'COMPLETED', terminal: true }) : json(202, { transferId: 't1', status: 'POST_REQUESTED' })))
+    const user = await fill('5')
+    await screen.findByText('Concluída')
+    await user.click(screen.getByRole('button', { name: 'Transferir' }))
+    await screen.findByText('Concluída')
+    const posts = () => calls.filter((c) => c.init?.method === 'POST')
+    expect(headerOf(posts()[1], 'Idempotency-Key')).not.toBe(headerOf(posts()[0], 'Idempotency-Key'))
+
+    mockFetch(() => json(500, { code: 'X', message: 'x' }))
+    const c2 = (globalThis.fetch as unknown as { mock: { calls: unknown[][] } }).mock.calls
+    await user.click(screen.getByRole('button', { name: 'Transferir' }))
+    await screen.findByRole('alert')
+    await user.type(screen.getByLabelText('Valor'), '1')
+    await user.click(screen.getByRole('button', { name: 'Transferir' }))
+    await screen.findByRole('alert')
+    const keys = c2.map((c) => new Headers((c[1] as RequestInit).headers).get('Idempotency-Key'))
+    expect(keys).toHaveLength(2)
+    expect(keys[0]).not.toBe(keys[1])
+  })
+})

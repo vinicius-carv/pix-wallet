@@ -21,4 +21,4 @@ const STATUSES: Record<string, string> = {
   FAILED: 'Falhou',
 }
 
-export const statusLabel = (s: string) => STATUSES[s] ?? 'Em processamento'
+export const statusLabel = (s: string) => STATUSES[s] ?? s

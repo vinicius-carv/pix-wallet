@@ -29,6 +29,6 @@ export function useSend(run: (key: string) => Promise<Accepted>) {
     pending, transferId, send,
     error: error ? errorText(error) : null,
     canRetry: !!error && (!(error instanceof ApiError) || error.status >= 500),
-    edited: () => { sub.reset(); setError(null) },
+    edited: () => { if (pending) return; sub.reset(); setError(null) },
   }
 }

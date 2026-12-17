@@ -22,7 +22,8 @@ async function call<T>(base: string, path: string, init: { method?: string; body
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
   })
   const text = await res.text()
-  const data = text ? JSON.parse(text) : null
+  let data: any = null
+  try { data = text ? JSON.parse(text) : null } catch { /* non-JSON body (e.g. proxy HTML) */ }
   if (!res.ok) throw new ApiError(res.status, data?.code ?? `HTTP_${res.status}`, data?.message ?? res.statusText)
   return data as T
 }

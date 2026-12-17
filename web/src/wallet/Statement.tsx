@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { listTransfers, type Transfer } from '../api'
 import { formatBRL } from '../money'
 import { statusLabel } from '../messages'
@@ -7,12 +7,15 @@ export function Statement({ accountId, refresh = 0 }: { accountId: string; refre
   const [items, setItems] = useState<Transfer[]>([])
   const [error, setError] = useState(false)
 
-  const load = (before?: string, append = false) =>
-    listTransfers(accountId, before)
-      .then((page) => { setError(false); setItems((old) => (append ? [...old, ...page] : page)) })
-      .catch(() => setError(true))
+  const seq = useRef(0) // only the latest load may apply its result
+  const load = (before?: string, append = false) => {
+    const mine = ++seq.current
+    return listTransfers(accountId, before)
+      .then((page) => { if (mine === seq.current) { setError(false); setItems((old) => (append ? [...old, ...page] : page)) } })
+      .catch(() => { if (mine === seq.current) setError(true) })
+  }
 
-  useEffect(() => { load() }, [accountId, refresh]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { load(); return () => { seq.current++ } }, [accountId, refresh]) // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <section>
