@@ -15,7 +15,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import tools.jackson.databind.json.JsonMapper;
 
-@SpringBootTest(classes = com.pixwallet.ledger.LedgerApplication.class, webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(classes = com.pixwallet.ledger.LedgerApplication.class, properties = "spring.config.name=ledger,application", webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class LedgerControllerIT extends AbstractLedgerIT {
 
     @LocalServerPort int port;

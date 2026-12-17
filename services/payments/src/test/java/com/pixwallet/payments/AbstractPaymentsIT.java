@@ -27,7 +27,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /** Singleton containers: started once per JVM, reaped by Ryuk; one Spring context shared by all ITs. */
-@SpringBootTest(classes = PaymentsApplication.class, webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(classes = PaymentsApplication.class, properties = "spring.config.name=payments,application", webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 public abstract class AbstractPaymentsIT {
 
     protected static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:17");

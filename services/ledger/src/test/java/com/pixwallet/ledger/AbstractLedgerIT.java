@@ -7,7 +7,7 @@ import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
 /** Singleton containers: started once per JVM, reaped by Ryuk; one Spring context shared by all ITs. */
-@SpringBootTest(classes = LedgerApplication.class)
+@SpringBootTest(classes = LedgerApplication.class, properties = "spring.config.name=ledger,application")
 public abstract class AbstractLedgerIT {
 
     protected static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:17");
