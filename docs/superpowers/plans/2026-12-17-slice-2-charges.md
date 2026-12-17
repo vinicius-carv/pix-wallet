@@ -22,6 +22,7 @@
 - No `LIMIT_RESERVED` saga status and no `REJECTED_LIMIT` saga row: the reservation commits with the saga row, and a refused reservation is a synchronous, idempotently stored `422 NIGHT_LIMIT_EXCEEDED` (designer's call; spec §7 lists the states, slice 3 may add them when fraud splits creation from posting).
 - A refund is an ordinary ledger posting merchant → original payer under a new saga id; the ledger needs no change in this slice.
 - Merchant webhook config and delivery log (§12) arrive with notifications in slice 3.
+- **Thin client (owner request):** the web app only sends what the user typed and shows what the backend returns. Every validation, business rule, calculation and security decision lives in the services. The front end never checks amounts, limits, balances, expiry, refundable amounts, charge status transitions or BR Code contents; it never decides which status is final. Allowed in the front end: rendering, pt-BR labels for backend codes/statuses, turning typed text into the request field type (e.g. `"12,34"` → `1234`; text it cannot convert is sent as `null` so the backend answers `INVALID_AMOUNT`), generating the `Idempotency-Key`, polling. Anything the UI needs to decide (show "Devolver"? stop polling? default refund value?) comes as a field computed by the backend.
 - Each money-moving form in the web app generates one `Idempotency-Key` (`crypto.randomUUID()`) per submission and reuses it when the user retries that same submission.
 
 ## API added in this slice
@@ -32,13 +33,13 @@
 | accounts | `GET /accounts` | `?limit=` (1–100, default 50) | 200 `[Account]` newest first |
 | accounts | `GET /accounts/{id}/pix-keys` | — | 200 `[{type, value}]` (value masked) |
 | payments | `GET /transfers` | `?accountId=&limit=(1–50, def 20)&before=<transferId>` | 200 `[Transfer]` where account is payer or payee, newest first |
-| payments | `POST /charges` | `{merchantAccountId, amountCents, description (≤ 72 chars), expiresInSeconds (60–86400, def 3600)}` | 201 `Charge` |
+| payments | `POST /charges` | `{merchantAccountId, amountCents, description (≤ 72 chars), expiresInMinutes (1–1440, def 60)}` | 201 `Charge` |
 | payments | `GET /charges/{id}` · `GET /charges?merchantAccountId=` | — | 200 `Charge` / `[Charge]` newest first, max 100 |
 | payments | `GET /charges/{id}/qr.png` | — | 200 `image/png` 300×300 of `brCode` |
 | payments | `POST /charge-payments` | `{payerAccountId, brCode}` | 202 `{transferId, status, chargeId}` |
 | payments | `POST /charges/{id}/refunds` | `{amountCents}` | 202 `{transferId, status, chargeId}` |
 
-`Account = {accountId, holderName, type}`. `Transfer` = the slice 1 `GET /transfers/{id}` shape plus `kind` and `chargeId` (nullable). `Charge = {chargeId, merchantAccountId, amountCents, description, status, expiresAt, refundedCents, brCode, paidByAccountId (nullable)}`. All `POST`s in payments require `Idempotency-Key`. Errors use the slice 1 `{code, message}` shape.
+`Account = {accountId, holderName, type}`. `Transfer` = the slice 1 `GET /transfers/{id}` shape plus `kind`, `chargeId` (nullable) and `terminal` (boolean, computed by payments: true for `COMPLETED`, `REJECTED_FUNDS`, `FAILED`). `Charge = {chargeId, merchantAccountId, amountCents, description, status, expiresAt, refundedCents, refundableCents, brCode, paidByAccountId (nullable)}` where `refundableCents` is computed by payments (`amountCents − refundedCents` when `PAID`, else `0`). All `POST`s in payments require `Idempotency-Key`. Errors use the slice 1 `{code, message}` shape.
 
 New error codes: `INVALID_CNPJ` (400), `CNPJ_ALREADY_REGISTERED` (409), `CPF_KEY_NOT_ALLOWED` (422, merchant registering a CPF key), `ACCOUNT_NOT_FOUND` (404, unknown payer), `NOT_A_MERCHANT` (422), `NIGHT_LIMIT_EXCEEDED` (422), `INVALID_BR_CODE` (400), `CHARGE_NOT_FOUND` (404), `CHARGE_NOT_PAYABLE` (409), `CHARGE_NOT_REFUNDABLE` (422), `REFUND_EXCEEDS_PAID` (422), `INVALID_EXPIRY` (400), `INVALID_DESCRIPTION` (400).
 
@@ -101,7 +102,7 @@ New error codes: `INVALID_CNPJ` (400), `CNPJ_ALREADY_REGISTERED` (409), `CPF_KEY
   - `transfers` gains `limit_window DATE NULL` (set when a reservation was made) and `charge_id UUID NULL`; `kind` CHECK becomes `('TRANSFER','DEPOSIT','CHARGE_PAYMENT','REFUND')`. `TransferRepository.Transfer` gains `kind`, `chargeId`, `limitWindow`.
   - `SagaSideEffects.onTerminal(Transfer t)`: called by `LedgerEventListener` inside its transaction right after `finish(...)` returns a transfer; when `t.status() != COMPLETED` and `t.limitWindow() != null` → `release(payer, limitWindow, amount)`. Tasks 4 and 5 add their kind branches here.
   - `TransferService.transfer`: payer looked up with `findAccount` inside the idempotent supplier; unknown payer → stored 404 `ACCOUNT_NOT_FOUND`; PERSON payer inside a night window → reservation in the same transaction as the saga row; refused → stored 422 `NIGHT_LIMIT_EXCEEDED`, no transfer row, no outbox row.
-  - `GET /transfers?accountId=&limit=&before=` per API table (keyset pagination on `(created_at, id)`).
+  - `GET /transfers?accountId=&limit=&before=` per API table (keyset pagination on `(created_at, id)`); both `GET /transfers` and `GET /transfers/{id}` include `kind`, `chargeId` and `terminal`.
   - Config `night-limit.cents: 100000`, `night-limit.zone: America/Sao_Paulo`.
 
 - [ ] **Step 1: Write tests**
@@ -111,7 +112,8 @@ New error codes: `INVALID_CNPJ` (400), `CNPJ_ALREADY_REGISTERED` (409), `CPF_KEY
   - `NightLimitIT.merchantPayerHasNoLimit`: payer stubbed as MERCHANT at 21:00 local → 150_000 accepted.
   - `NightLimitIT.failedSagaReleasesReservation`: reserve 60_000 at night, publish `LedgerRejected` for it → status `REJECTED_FUNDS` and `reserved_cents == 0`; a new 90_000 transfer is then accepted.
   - `TransferApiIT.unknownPayerIs404`: payer lookup 404 `ACCOUNT_NOT_FOUND` → stored 404, replayed for same key.
-  - `TransferApiIT.historyListsBothSidesNewestFirst`: 3 transfers where A is payer or payee → `GET /transfers?accountId=A&limit=2` → 2 newest; `before=<last id>` → the third.
+  - `TransferApiIT.historyListsBothSidesNewestFirst`: 3 transfers where A is payer or payee → `GET /transfers?accountId=A&limit=2` → 2 newest; `before=<last id>` → the third; `limit=0` or `51` → 400 `INVALID_REQUEST`.
+  - `TransferApiIT.terminalFlag`: `POST_REQUESTED` → `terminal=false`; after `LedgerPosted` → `terminal=true`.
 - [ ] **Step 2: Run** `./gradlew :services:payments:test` → new tests FAIL.
 - [ ] **Step 3: Implement** as specified in Interfaces. Existing transfer/deposit tests now stub the payer lookup (extend `AbstractPaymentsIT#stubAccount` with a type argument, default PERSON). `AbstractPaymentsIT` installs the `MutableClock` set to a daytime instant (2026-12-17T15:00:00Z) and resets it before each test, so module tests behave the same at any hour. `SystemHarness` boots payments with `--night-limit.cents=10000000000` so the slice 1 system tests (which reserve before the ledger answers) stay deterministic when run at night.
 - [ ] **Step 4: Run** `./gradlew :services:payments:test` → PASS.
@@ -161,9 +163,9 @@ New error codes: `INVALID_CNPJ` (400), `CNPJ_ALREADY_REGISTERED` (409), `CPF_KEY
   - `SagaSideEffects` for `CHARGE_PAYMENT`: COMPLETED → `markPaid` + enqueue `ChargePaid`; any failure → `backToPending` (plus the Task 2 limit release).
 
 - [ ] **Step 1: Write tests**
-  - `ChargeApiIT.createAndGet`: merchant stubbed (MERCHANT, holderName "Padaria Pão Bom") → 201, `status PENDING`, `expiresAt = clock + 3600s`, `brCode` parses to the charge id and amount; `GET /charges/{id}/qr.png` → 200 `image/png`; `GET /charges?merchantAccountId=` lists it.
-  - `ChargeApiIT.createValidation`: PERSON id → 422 `NOT_A_MERCHANT`; `expiresInSeconds` 59 or 86401 → 400 `INVALID_EXPIRY`; description 73 chars → 400 `INVALID_DESCRIPTION`; amount 0 → 400 `INVALID_AMOUNT`.
-  - `ChargeApiIT.payCompletes`: pay → 202 with `chargeId`; charge `PAYING`; publish `LedgerPosted` for the transfer → charge `PAID`, `paidByAccountId` = payer, one `ChargePaid` outbox row.
+  - `ChargeApiIT.createAndGet`: merchant stubbed (MERCHANT, holderName "Padaria Pão Bom") → 201, `status PENDING`, `expiresAt = clock + 60min`, `refundableCents == 0`, `brCode` parses to the charge id and amount; `GET /charges/{id}/qr.png` → 200 `image/png`; `GET /charges?merchantAccountId=` lists it.
+  - `ChargeApiIT.createValidation`: PERSON id → 422 `NOT_A_MERCHANT`; `expiresInMinutes` 0 or 1441 or `"abc"` → 400 `INVALID_EXPIRY`; description 73 chars → 400 `INVALID_DESCRIPTION`; amount 0 → 400 `INVALID_AMOUNT`.
+  - `ChargeApiIT.payCompletes`: pay → 202 with `chargeId`; charge `PAYING`; publish `LedgerPosted` for the transfer → charge `PAID`, `paidByAccountId` = payer, `refundableCents == amountCents`, one `ChargePaid` outbox row.
   - `ChargeApiIT.failedPaymentReturnsToPending` (Review Focus 3): at night, pay → publish `LedgerRejected` → charge `PENDING`, payer `reserved_cents == 0`; a second payer can pay it.
   - `ChargeApiIT.badBrCodes` (Review Focus 2): one char changed → 400 `INVALID_BR_CODE`; valid code with recomputed CRC but different amount → 400 `INVALID_BR_CODE`; same `Idempotency-Key` then succeeds with the correct code (nothing stored).
   - `ChargeApiIT.selfPayment` (Review Focus 5): payer = merchant → 422 `SAME_ACCOUNT`.
@@ -194,7 +196,7 @@ New error codes: `INVALID_CNPJ` (400), `CNPJ_ALREADY_REGISTERED` (409), `CPF_KEY
   - `RefundIT.concurrentRefundsNeverExceedPaid` (test 12): PAID charge of 10_000 (drive it via `LedgerPosted`); 10 concurrent refunds of 3_000 with distinct keys → exactly 3 × 202, 7 × 422 `REFUND_EXCEEDS_PAID`; `refunded_cents == 9_000`; 3 `REFUND` transfer rows with payer = merchant and payee = original payer.
   - `RefundIT.rejectedRefundReleasesAmount` (Review Focus 4): refund 10_000 → publish `LedgerRejected` → `refunded_cents == 0`, refund status `REJECTED_FUNDS`; a new refund of 4_000 → 202.
   - `RefundIT.notPaidNotRefundable`: PENDING charge → 422 `CHARGE_NOT_REFUNDABLE`; unknown id → 404 `CHARGE_NOT_FOUND`.
-  - `RefundIT.partialRefundsAddUp`: 4_000 then 6_000 → both 202; then 1 → 422 `REFUND_EXCEEDS_PAID`.
+  - `RefundIT.partialRefundsAddUp`: 4_000 then 6_000 → both 202 and `refundableCents` goes 6_000 → 0; then 1 → 422 `REFUND_EXCEEDS_PAID`.
 - [ ] **Step 2: Run** `./gradlew :services:payments:test --tests '*RefundIT*'` → FAIL.
 - [ ] **Step 3: Implement** as specified.
 - [ ] **Step 4: Run** `./gradlew :services:payments:test` → PASS.
@@ -228,13 +230,13 @@ New error codes: `INVALID_CNPJ` (400), `CNPJ_ALREADY_REGISTERED` (409), `CPF_KEY
 
 **Interfaces:**
 - Produces:
-  - `formatBRL(cents: number) -> string`; `parseBRL(input: string) -> number | null` (`"1.234,56"` → 123456, `"10"` → 1000, `"10,5"` → 1050, `"abc"`/`"-1"`/`"0"` → null).
+  - `formatBRL(cents: number) -> string`; `toCents(input: string) -> number | null`: format conversion only, no business validation (`"1.234,56"` → 123456, `"10"` → 1000, `"10,5"` → 1050, `"0"` → 0, `"-1"` → -100, `"abc"` → null). Whatever it returns is sent; the backend accepts or rejects.
   - `api.ts`: typed functions for every endpoint the UI calls; non-2xx → throws `ApiError {status, code, message}`; money-moving calls take an `idempotencyKey` argument.
   - `useSubmission()` hook: holds one key per submission; `retry()` reuses it, `reset()` makes a new one.
-  - Screens (pt-BR): account picker ("Entrar como…" list from `GET /accounts`, create person account form); Wallet: balance (ledger `GET /accounts/{id}/balance`), "Depositar (simulado)", PIX keys list + register, "Transferir por chave", "Pagar com copia e cola" (textarea), extrato from `GET /transfers?accountId=` with "Carregar mais" button / infinite scroll via `before`. After a 202 the UI polls `GET /transfers/{id}` every 1s until terminal and shows the result.
-  - Error messages map API codes to pt-BR text (at least: `INSUFFICIENT_FUNDS`/`REJECTED_FUNDS` → "Saldo insuficiente", `NIGHT_LIMIT_EXCEEDED` → "Limite noturno de R$ 1.000,00 atingido", `CHARGE_NOT_PAYABLE` → "Cobrança não está mais disponível para pagamento", `INVALID_BR_CODE` → "Código PIX inválido", `PIX_KEY_NOT_FOUND` → "Chave PIX não encontrada").
+  - Screens (pt-BR): account picker ("Entrar como…" list from `GET /accounts`, create person account form); Wallet: balance (ledger `GET /accounts/{id}/balance`), "Depositar (simulado)", PIX keys list + register, "Transferir por chave", "Pagar com copia e cola" (textarea), extrato from `GET /transfers?accountId=` with "Carregar mais" button / infinite scroll via `before`. After a 202 the UI polls `GET /transfers/{id}` every 1s until the backend's `terminal` is true and shows the result.
+  - Error messages: a presentation-only table maps API codes to pt-BR text (unknown codes show the backend `message`) (at least: `INSUFFICIENT_FUNDS`/`REJECTED_FUNDS` → "Saldo insuficiente", `NIGHT_LIMIT_EXCEEDED` → "Limite noturno de R$ 1.000,00 atingido", `CHARGE_NOT_PAYABLE` → "Cobrança não está mais disponível para pagamento", `INVALID_BR_CODE` → "Código PIX inválido", `PIX_KEY_NOT_FOUND` → "Chave PIX não encontrada").
 
-- [ ] **Step 1: Write tests** (Vitest + RTL, `fetch` mocked): `money.test.ts` (cases above); `idempotency.test.ts` (retry reuses key, reset changes it); `TransferForm.test.tsx` (submits amount in cents with `Idempotency-Key`; network error then "Tentar novamente" sends the same key; 422 `NIGHT_LIMIT_EXCEEDED` shows the pt-BR message); `Statement.test.tsx` ("Carregar mais" requests `before=<last id>`).
+- [ ] **Step 1: Write tests** (Vitest + RTL, `fetch` mocked): `money.test.ts` (cases above); `idempotency.test.ts` (retry reuses key, reset changes it); `TransferForm.test.tsx` (submits amount in cents with `Idempotency-Key`; typing `"0"` or `"abc"` still sends the request — no client-side blocking — and the backend's 400 `INVALID_AMOUNT` is shown; network error then "Tentar novamente" sends the same key; 422 `NIGHT_LIMIT_EXCEEDED` shows the pt-BR message); `TransferStatus.test.tsx` (keeps polling while `terminal=false` even if status text looks final, stops when `terminal=true`); `Statement.test.tsx` ("Carregar mais" requests `before=<last id>`).
 - [ ] **Step 2: Run** `npm test` in `web/` → FAIL.
 - [ ] **Step 3: Implement** the scaffold, client and wallet screens. Plain CSS, no UI framework.
 - [ ] **Step 4: Run** `npm test` and `npm run build` → PASS.
@@ -250,10 +252,10 @@ New error codes: `INVALID_CNPJ` (400), `CNPJ_ALREADY_REGISTERED` (409), `CPF_KEY
 **Interfaces:**
 - Consumes: `api.ts`, `useSubmission`, `formatBRL`/`parseBRL` (Task 7).
 - Produces:
-  - Merchant panel (shown when the picked account is MERCHANT; account picker also creates merchants with CNPJ): "Nova cobrança" form (valor, descrição, validade em minutos) → shows QR image (`/api/payments/charges/{id}/qr.png`) and the "copia e cola" text with a "Copiar" button; charges list polling `GET /charges?merchantAccountId=` every 2s with status badges (Pendente, Pagando, Paga, Expirada) and refunded amount; "Devolver" on PAID charges with amount defaulting to the remaining refundable value.
+  - Merchant panel (shown when the backend says the picked account's `type` is MERCHANT; account picker also creates merchants with CNPJ, sending the typed CNPJ as-is): "Nova cobrança" form (valor, descrição, validade em minutos → `expiresInMinutes` as typed) → shows QR image (`/api/payments/charges/{id}/qr.png`) and the "copia e cola" text with a "Copiar" button; charges list polling `GET /charges?merchantAccountId=` every 2s with status badges (Pendente, Pagando, Paga, Expirada) and refunded amount; "Devolver" shown when the backend's `refundableCents > 0`, with the amount field prefilled from `refundableCents` (no client arithmetic).
   - nginx: serves the SPA (fallback to `index.html`) and proxies `/api/accounts/` → `http://accounts:8080/`, `/api/payments/` → `http://payments:8080/`, `/api/ledger/` → `http://ledger:8080/` (use the container ports compose already defines).
 
-- [ ] **Step 1: Write tests**: `ChargeForm.test.tsx` (sends `amountCents` and `expiresInSeconds = minutes × 60` with an `Idempotency-Key`; shows the returned `brCode` and QR `img src`); `ChargeList.test.tsx` (renders pt-BR status labels; "Devolver" only on PAID; refund default = `amountCents − refundedCents`).
+- [ ] **Step 1: Write tests**: `ChargeForm.test.tsx` (sends `amountCents` and `expiresInMinutes` as typed with an `Idempotency-Key`; shows the returned `brCode` and QR `img src`; a backend 400 `INVALID_EXPIRY` is shown, nothing is blocked client-side); `ChargeList.test.tsx` (renders pt-BR status labels; "Devolver" present iff `refundableCents > 0`; refund field prefilled with `refundableCents`); a grep-style test or review check that `web/src` contains no business constants (`100000`, `1440`, `72`, status-transition logic).
 - [ ] **Step 2: Run** `npm test` → FAIL.
 - [ ] **Step 3: Implement** panel, Dockerfile, nginx config, compose service.
 - [ ] **Step 4: Verify** `npm test` and `npm run build` PASS; `docker compose --profile core up --build -d`; in a browser at `http://localhost:8080`: create a person and a merchant, deposit, create a charge, pay it from the wallet with copia e cola, see it turn "Paga", refund part of it, see the wallet balance change. Save screenshots of the wallet and the merchant panel to `docs/img/` (`wallet.png`, `merchant.png`). Stop the stack.
