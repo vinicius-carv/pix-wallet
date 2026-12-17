@@ -120,7 +120,7 @@ class MoneyPathSystemTest {
         assertThat(balance(ana)).isEqualTo(7_500);
     }
 
-    /** Test 9: the broker freezes for 30s right after the transfer is accepted. */
+    /** Test 9: the broker is frozen for 30s from before the transfer is accepted; it must settle once it is back. */
     @Test
     void kafkaDown30s() throws InterruptedException {
         String ana = account("Ana Souza");
@@ -128,8 +128,16 @@ class MoneyPathSystemTest {
         String key = emailKey(bia);
         fund(ana, 10_000);
 
-        String id = accepted(transfer(ana, key, 2_500, newKey()));
-        SystemHarness.pauseKafka(Duration.ofSeconds(30));
+        // paused before the POST: accepting needs only Postgres (transfer row + outbox), so the saga cannot settle early
+        SystemHarness.pauseKafka();
+        String id;
+        try {
+            id = accepted(transfer(ana, key, 2_500, newKey()));
+            Thread.sleep(30_000);
+            assertThat(status(id)).isIn("POST_REQUESTED", "CANCEL_REQUESTED");
+        } finally {
+            SystemHarness.unpauseKafka();
+        }
 
         awaitStatus(id, "COMPLETED", 60);
         assertThat(debits(ana)).isEqualTo(1);

@@ -102,15 +102,13 @@ public final class SystemHarness {
         return RUNNING.get(s).getBean(type);
     }
 
-    /** Freezes the broker process (its port stays mapped, connections hang), then resumes it. Blocks for {@code d}. */
-    public static void pauseKafka(Duration d) throws InterruptedException {
-        var docker = DockerClientFactory.instance().client();
-        docker.pauseContainerCmd(KAFKA.getContainerId()).exec();
-        try {
-            Thread.sleep(d.toMillis());
-        } finally {
-            docker.unpauseContainerCmd(KAFKA.getContainerId()).exec();
-        }
+    /** Freezes the broker process: its port stays mapped and client connections hang until {@link #unpauseKafka()}. */
+    public static void pauseKafka() {
+        DockerClientFactory.instance().client().pauseContainerCmd(KAFKA.getContainerId()).exec();
+    }
+
+    public static void unpauseKafka() {
+        DockerClientFactory.instance().client().unpauseContainerCmd(KAFKA.getContainerId()).exec();
     }
 
     public static Client accounts() { return new Client(Service.ACCOUNTS); }
