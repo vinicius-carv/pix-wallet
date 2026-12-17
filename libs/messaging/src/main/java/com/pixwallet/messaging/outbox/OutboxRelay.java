@@ -29,6 +29,7 @@ public class OutboxRelay {
     private final TransactionTemplate tx;
     private final JsonMapper mapper;
     private volatile boolean paused;
+    private volatile String lastFailure;
 
     public OutboxRelay(
             JdbcClient jdbc,
@@ -60,9 +61,23 @@ public class OutboxRelay {
         if (paused) return;
         try {
             tx.executeWithoutResult(s -> sendBatch());
+            lastFailure = null;
         } catch (RuntimeException e) {
-            log.warn("outbox relay batch failed, will retry: {}", e.toString());
+            // full stack trace on the first failure and whenever the failure changes; short line while it repeats
+            String signature = rootCause(e).toString();
+            if (!signature.equals(lastFailure)) {
+                lastFailure = signature;
+                log.warn("outbox relay batch failed, will retry", e);
+            } else {
+                log.warn("outbox relay batch still failing: {}", signature);
+            }
+            return;
         }
+    }
+
+    private static Throwable rootCause(Throwable t) {
+        while (t.getCause() != null && t.getCause() != t) t = t.getCause();
+        return t;
     }
 
     private void sendBatch() {
