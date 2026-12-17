@@ -2,10 +2,10 @@ package com.pixwallet.ledger.posting;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import com.pixwallet.ledger.LedgerApplication;
 import com.pixwallet.ledger.posting.PostingOutcome.Cancelled;
 import com.pixwallet.ledger.posting.PostingOutcome.Posted;
 import com.pixwallet.ledger.posting.PostingOutcome.Rejected;
+import com.pixwallet.ledger.AbstractLedgerIT;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -17,28 +17,9 @@ import java.util.concurrent.Callable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.simple.JdbcClient;
-import org.springframework.test.context.DynamicPropertyRegistry;
-import org.springframework.test.context.DynamicPropertySource;
-import org.testcontainers.postgresql.PostgreSQLContainer;
 
-@SpringBootTest(classes = LedgerApplication.class)
-class PostingServiceIT {
-
-    // Singleton container: started once per JVM, reaped by Ryuk.
-    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:17");
-
-    static {
-        POSTGRES.start();
-    }
-
-    @DynamicPropertySource
-    static void props(DynamicPropertyRegistry r) {
-        r.add("spring.datasource.url", POSTGRES::getJdbcUrl);
-        r.add("spring.datasource.username", POSTGRES::getUsername);
-        r.add("spring.datasource.password", POSTGRES::getPassword);
-    }
+class PostingServiceIT extends AbstractLedgerIT {
 
     static final UUID CASH_IN = PostingService.CASH_IN;
 
