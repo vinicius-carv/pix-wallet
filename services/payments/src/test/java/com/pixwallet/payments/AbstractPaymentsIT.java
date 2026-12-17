@@ -1,0 +1,132 @@
+package com.pixwallet.payments;
+
+import com.github.tomakehurst.wiremock.WireMockServer;
+import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.function.Predicate;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.serialization.StringDeserializer;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.http.MediaType;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.web.client.RestClient;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.kafka.KafkaContainer;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+/** Singleton containers: started once per JVM, reaped by Ryuk; one Spring context shared by all ITs. */
+@SpringBootTest(classes = PaymentsApplication.class, properties = "spring.config.name=payments,application", webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+public abstract class AbstractPaymentsIT {
+
+    protected static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:17");
+    protected static final GenericContainer<?> REDIS = new GenericContainer<>("redis:7").withExposedPorts(6379);
+    protected static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:3.9.1");
+    /** Stands in for the accounts service (PIX key resolution). */
+    protected static final WireMockServer ACCOUNTS = new WireMockServer(WireMockConfiguration.options().dynamicPort());
+
+    protected static final JsonMapper TEST_JSON = JsonMapper.builder().build();
+
+    static {
+        POSTGRES.start();
+        REDIS.start();
+        KAFKA.start();
+        ACCOUNTS.start();
+    }
+
+    @DynamicPropertySource
+    static void props(DynamicPropertyRegistry r) {
+        r.add("spring.datasource.url", POSTGRES::getJdbcUrl);
+        r.add("spring.datasource.username", POSTGRES::getUsername);
+        r.add("spring.datasource.password", POSTGRES::getPassword);
+        r.add("spring.data.redis.host", REDIS::getHost);
+        r.add("spring.data.redis.port", () -> REDIS.getMappedPort(6379));
+        r.add("spring.kafka.bootstrap-servers", KAFKA::getBootstrapServers);
+        r.add("outbox.relay.interval", () -> "100ms");
+        r.add("accounts.base-url", ACCOUNTS::baseUrl);
+        r.add("saga.retry-after", () -> "200ms");
+        r.add("saga.max-attempts", () -> "3");
+    }
+
+    /** Makes accounts report {@code accountId} as existing, as the deposit path requires. */
+    protected static void stubAccount(UUID accountId) {
+        ACCOUNTS.stubFor(com.github.tomakehurst.wiremock.client.WireMock.get(
+                        com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo("/accounts/" + accountId))
+                .willReturn(com.github.tomakehurst.wiremock.client.WireMock.okJson(
+                        "{\"accountId\":\"" + accountId + "\",\"holderName\":\"Test\",\"type\":\"PERSON\"}")));
+    }
+
+    @LocalServerPort
+    protected int port;
+
+    protected record Http(int status, JsonNode body) {}
+
+    /** POST with an optional Idempotency-Key; never throws on 4xx/5xx. */
+    protected Http post(String path, String idempotencyKey, Object body) {
+        var spec = RestClient.create("http://localhost:" + port).post().uri(path)
+                .contentType(MediaType.APPLICATION_JSON).body(TEST_JSON.writeValueAsString(body));
+        if (idempotencyKey != null) spec = spec.header("Idempotency-Key", idempotencyKey);
+        return spec.exchange((req, res) -> toHttp(res.getStatusCode().value(), res.getBody().readAllBytes()));
+    }
+
+    protected Http httpGet(String path) {
+        return RestClient.create("http://localhost:" + port).get().uri(path)
+                .exchange((req, res) -> toHttp(res.getStatusCode().value(), res.getBody().readAllBytes()));
+    }
+
+    private static Http toHttp(int status, byte[] body) {
+        String s = new String(body, StandardCharsets.UTF_8);
+        return new Http(status, s.isEmpty() ? null : TEST_JSON.readTree(s));
+    }
+
+    /**
+     * Reads a topic from the beginning (manual assignment, no group rebalance) until {@code expected}
+     * matching records arrived, then polls briefly to catch unexpected extras.
+     */
+    protected static List<ConsumerRecord<String, String>> read(
+            String topic, Predicate<ConsumerRecord<String, String>> filter, int expected) {
+        var out = new ArrayList<ConsumerRecord<String, String>>();
+        try (var c = new KafkaConsumer<String, String>(Map.of(
+                ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers(),
+                ConsumerConfig.GROUP_ID_CONFIG, "test-" + UUID.randomUUID(),
+                ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false,
+                ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class,
+                ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class))) {
+            var parts = c.partitionsFor(topic).stream().map(p -> new TopicPartition(topic, p.partition())).toList();
+            c.assign(parts);
+            c.seekToBeginning(parts);
+            long deadline = System.currentTimeMillis() + 15_000;
+            while (out.size() < expected && System.currentTimeMillis() < deadline) {
+                c.poll(Duration.ofMillis(300)).forEach(r -> { if (filter.test(r)) out.add(r); });
+            }
+            c.poll(Duration.ofMillis(500)).forEach(r -> { if (filter.test(r)) out.add(r); });
+        }
+        return out;
+    }
+
+    protected static JsonNode json(ConsumerRecord<String, String> r) {
+        return TEST_JSON.readTree(r.value());
+    }
+
+    /** Matches an envelope of the given type whose payload sagaId or transferId equals {@code id}. */
+    protected static Predicate<ConsumerRecord<String, String>> ofType(String type, Object id) {
+        String s = id.toString();
+        return r -> {
+            JsonNode n = TEST_JSON.readTree(r.value());
+            return type.equals(n.path("type").asString())
+                    && (s.equals(n.path("payload").path("sagaId").asString())
+                        || s.equals(n.path("payload").path("transferId").asString()));
+        };
+    }
+}

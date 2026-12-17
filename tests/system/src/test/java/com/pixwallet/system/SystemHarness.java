@@ -1,0 +1,161 @@
+package com.pixwallet.system;
+
+import com.pixwallet.accounts.AccountsApplication;
+import com.pixwallet.ledger.LedgerApplication;
+import com.pixwallet.payments.PaymentsApplication;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.List;
+import java.util.Map;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.testcontainers.DockerClientFactory;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.kafka.KafkaContainer;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+import org.testcontainers.utility.MountableFile;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+/**
+ * The whole slice in one JVM: one Postgres (databases accounts, payments, ledger), one Kafka, one Redis,
+ * and the three Spring Boot apps on random ports. Containers are JVM singletons reaped by Ryuk.
+ */
+public final class SystemHarness {
+
+    public enum Service { ACCOUNTS, PAYMENTS, LEDGER }
+
+    public record Http(int status, JsonNode body) {}
+
+    public static final JsonMapper JSON = JsonMapper.builder().build();
+
+    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:17")
+            .withUsername("pix").withPassword("pix")
+            .withCopyFileToContainer(MountableFile.forHostPath("../../infra/postgres/init.sql"),
+                    "/docker-entrypoint-initdb.d/init.sql");
+    static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:3.9.1");
+    static final GenericContainer<?> REDIS = new GenericContainer<>("redis:7").withExposedPorts(6379);
+
+    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    private static final Map<Service, ConfigurableApplicationContext> RUNNING = new EnumMap<>(Service.class);
+
+    static {
+        POSTGRES.start();
+        KAFKA.start();
+        REDIS.start();
+        start(Service.ACCOUNTS);
+        start(Service.LEDGER);
+        start(Service.PAYMENTS);
+    }
+
+    private SystemHarness() {}
+
+    public static synchronized void start(Service s, String... extraProps) {
+        if (RUNNING.containsKey(s)) throw new IllegalStateException(s + " already running");
+        String db = s.name().toLowerCase();
+        var props = new ArrayList<>(List.of(
+                "spring.config.name=" + db,
+                "server.port=0",
+                "spring.datasource.url=" + "jdbc:postgresql://" + POSTGRES.getHost() + ":" + POSTGRES.getMappedPort(5432) + "/" + db,
+                "spring.datasource.username=pix",
+                "spring.datasource.password=pix",
+                "spring.datasource.hikari.maximum-pool-size=20",
+                "spring.kafka.bootstrap-servers=" + KAFKA.getBootstrapServers(),
+                "spring.data.redis.host=" + REDIS.getHost(),
+                "spring.data.redis.port=" + REDIS.getMappedPort(6379),
+                "outbox.relay.interval=100ms",
+                "saga.retry-after=1s",
+                "saga.max-attempts=3"));
+        Class<?> main = switch (s) {
+            // every service jar is on this classpath; accounts has no outbox tables, so keep the library out of it
+            case ACCOUNTS -> {
+                props.add("spring.autoconfigure.exclude=com.pixwallet.messaging.MessagingAutoConfiguration");
+                yield AccountsApplication.class;
+            }
+            case LEDGER -> LedgerApplication.class;
+            case PAYMENTS -> {
+                props.add("accounts.base-url=" + baseUrl(Service.ACCOUNTS));
+                yield PaymentsApplication.class;
+            }
+        };
+        props.addAll(List.of(extraProps));
+        // command-line args: they outrank the service's own yml (builder properties would not)
+        RUNNING.put(s, new SpringApplicationBuilder(main).run(props.stream().map(p -> "--" + p).toArray(String[]::new)));
+    }
+
+    public static synchronized void stop(Service s) {
+        var ctx = RUNNING.remove(s);
+        if (ctx == null) throw new IllegalStateException(s + " not running");
+        ctx.close();
+    }
+
+    public static synchronized void ensureRunning(Service s) {
+        if (!RUNNING.containsKey(s)) start(s);
+    }
+
+    public static synchronized <T> T bean(Service s, Class<T> type) {
+        return RUNNING.get(s).getBean(type);
+    }
+
+    /** Freezes the broker process: its port stays mapped and client connections hang until {@link #unpauseKafka()}. */
+    public static void pauseKafka() {
+        DockerClientFactory.instance().client().pauseContainerCmd(KAFKA.getContainerId()).exec();
+    }
+
+    /** Idempotent: a no-op when the broker is not frozen. */
+    public static void unpauseKafka() {
+        var docker = DockerClientFactory.instance().client();
+        if (Boolean.TRUE.equals(docker.inspectContainerCmd(KAFKA.getContainerId()).exec().getState().getPaused())) {
+            docker.unpauseContainerCmd(KAFKA.getContainerId()).exec();
+        }
+    }
+
+    public static Client accounts() { return new Client(Service.ACCOUNTS); }
+
+    public static Client payments() { return new Client(Service.PAYMENTS); }
+
+    public static Client ledger() { return new Client(Service.LEDGER); }
+
+    private static synchronized String baseUrl(Service s) {
+        var ctx = RUNNING.get(s);
+        if (ctx == null) throw new IllegalStateException(s + " not running");
+        return "http://localhost:" + ctx.getEnvironment().getProperty("local.server.port");
+    }
+
+    /** Thin HTTP client; never throws on 4xx/5xx. */
+    public record Client(Service service) {
+
+        public Http get(String path) {
+            return send(HttpRequest.newBuilder(uri(path)).GET());
+        }
+
+        public Http post(String path, Object body) {
+            return post(path, null, body);
+        }
+
+        public Http post(String path, String idempotencyKey, Object body) {
+            var b = HttpRequest.newBuilder(uri(path)).header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(body)));
+            if (idempotencyKey != null) b.header("Idempotency-Key", idempotencyKey);
+            return send(b);
+        }
+
+        private URI uri(String path) {
+            return URI.create(baseUrl(service) + path);
+        }
+
+        private static Http send(HttpRequest.Builder b) {
+            try {
+                var res = HTTP.send(b.timeout(Duration.ofSeconds(30)).build(), HttpResponse.BodyHandlers.ofString());
+                return new Http(res.statusCode(), res.body().isEmpty() ? null : JSON.readTree(res.body()));
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        }
+    }
+}

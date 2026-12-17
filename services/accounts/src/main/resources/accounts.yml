@@ -1,0 +1,8 @@
+spring:
+  application.name: accounts
+  flyway.locations: classpath:db/accounts
+  datasource:
+    url: ${ACCOUNTS_DB_URL:jdbc:postgresql://localhost:5432/accounts}
+    username: ${DB_USER:pix}
+    password: ${DB_PASSWORD:pix}
+logging.structured.format.console: ecs
