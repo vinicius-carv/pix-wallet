@@ -21,6 +21,7 @@ public class OutboxRelay {
 
     private static final Logger log = LoggerFactory.getLogger(OutboxRelay.class);
     private static final int BATCH_SIZE = 100;
+    private static final long REPEAT_LOG_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(30);
 
     private record Row(long id, String topic, String key, String envelope, String headers) {}
 
@@ -30,6 +31,7 @@ public class OutboxRelay {
     private final JsonMapper mapper;
     private volatile boolean paused;
     private volatile String lastFailure;
+    private volatile long lastRepeatLogNanos;
 
     public OutboxRelay(
             JdbcClient jdbc,
@@ -67,9 +69,13 @@ public class OutboxRelay {
             String signature = rootCause(e).toString();
             if (!signature.equals(lastFailure)) {
                 lastFailure = signature;
+                lastRepeatLogNanos = System.nanoTime();
                 log.warn("outbox relay batch failed, will retry", e);
-            } else {
+            } else if (System.nanoTime() - lastRepeatLogNanos >= REPEAT_LOG_INTERVAL_NANOS) {
+                lastRepeatLogNanos = System.nanoTime();
                 log.warn("outbox relay batch still failing: {}", signature);
+            } else {
+                log.debug("outbox relay batch still failing: {}", signature);
             }
             return;
         }
