@@ -1,3 +1,4 @@
 rootProject.name = 'pix-wallet'
 include 'libs:messaging'
 include 'services:ledger'
+include 'services:accounts'
