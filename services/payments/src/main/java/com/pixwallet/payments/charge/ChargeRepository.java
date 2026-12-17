@@ -90,9 +90,29 @@ public class ChargeRepository {
      * re-checks after the lock.
      */
     public List<UUID> expireDue(Instant now, int limit) {
-        return jdbc.sql("UPDATE charges SET status = 'EXPIRED', version = version + 1 WHERE status = 'PENDING' "
-                        + "AND id IN (SELECT id FROM charges WHERE status = 'PENDING' AND expires_at <= ? "
-                        + "ORDER BY expires_at LIMIT ? FOR UPDATE SKIP LOCKED) RETURNING id")
+        return jdbc.sql("WITH due AS (SELECT id FROM charges WHERE status = 'PENDING' AND expires_at <= ? "
+                        + "ORDER BY expires_at LIMIT ? FOR UPDATE SKIP LOCKED) "
+                        + "UPDATE charges c SET status = 'EXPIRED', version = c.version + 1 FROM due "
+                        + "WHERE c.id = due.id AND c.status = 'PENDING' RETURNING c.id")
                 .params(ts(now), limit).query(UUID.class).list();
+    }
+
+    /** Row-locks the charge until the transaction ends; refunds of one charge are serialized here. */
+    public Optional<Charge> lockForRefund(UUID id) {
+        return jdbc.sql("SELECT " + COLUMNS + " FROM charges WHERE id = ? FOR UPDATE").param(id)
+                .query(ChargeRepository::map).optional();
+    }
+
+    /** Reserves a refund; the caller holds the row lock and checked the bound. */
+    public void addRefunded(UUID id, long cents) {
+        jdbc.sql("UPDATE charges SET refunded_cents = refunded_cents + ?, version = version + 1 WHERE id = ?")
+                .params(cents, id).update();
+    }
+
+    /** Releases a failed refund's reservation; false (nothing changed) rather than going below zero. */
+    public boolean releaseRefunded(UUID id, long cents) {
+        return jdbc.sql("UPDATE charges SET refunded_cents = refunded_cents - ?, version = version + 1 "
+                        + "WHERE id = ? AND refunded_cents >= ?")
+                .params(cents, id, cents).update() == 1;
     }
 }

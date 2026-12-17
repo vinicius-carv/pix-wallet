@@ -20,10 +20,12 @@ class ChargeController {
     static final int QR_SIZE = 300;
 
     private final ChargeService service;
+    private final RefundService refunds;
     private final JsonMapper mapper;
 
-    ChargeController(ChargeService service, JsonMapper mapper) {
+    ChargeController(ChargeService service, RefundService refunds, JsonMapper mapper) {
         this.service = service;
+        this.refunds = refunds;
         this.mapper = mapper;
     }
 
@@ -37,6 +39,13 @@ class ChargeController {
     ResponseEntity<JsonNode> pay(@RequestHeader(name = "Idempotency-Key", required = false) String key,
                                  @RequestBody JsonNode body) {
         return toEntity(service.pay(key, body));
+    }
+
+    /** A non-UUID id is answered 400 INVALID_REQUEST by ApiExceptionHandler. */
+    @PostMapping("/charges/{id}/refunds")
+    ResponseEntity<JsonNode> refund(@RequestHeader(name = "Idempotency-Key", required = false) String key,
+                                    @PathVariable UUID id, @RequestBody JsonNode body) {
+        return toEntity(refunds.refund(key, id, body));
     }
 
     @GetMapping("/charges/{id}")

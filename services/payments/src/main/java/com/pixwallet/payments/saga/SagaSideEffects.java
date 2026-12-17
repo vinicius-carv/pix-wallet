@@ -35,6 +35,13 @@ public class SagaSideEffects {
         if (!completed && t.limitWindow() != null) {
             nightLimit.release(t.payerAccountId(), t.limitWindow(), t.amountCents());
         }
+        if ("REFUND".equals(t.kind()) && !completed) {
+            // guarded release: a CHECK violation here would poison the listener
+            if (!charges.releaseRefunded(t.chargeId(), t.amountCents())) {
+                log.error("refund {} release would make charge {} negative", t.id(), t.chargeId());
+            }
+            return;
+        }
         if (!"CHARGE_PAYMENT".equals(t.kind())) return;
         if (!completed) {
             if (!charges.backToPending(t.chargeId(), t.id())) log.warn("charge {} was not held by this saga", t.chargeId());

@@ -73,7 +73,6 @@ class ChargeConcurrencyIT extends AbstractPaymentsIT {
     @Test
     void paymentRacingExpiry() throws Exception {
         UUID merchant = UUID.randomUUID();
-        int paid = 0, expired = 0;
         for (int round = 0; round < 50; round++) {
             // far in the past, so no other test's charge is due at T
             Instant t = Instant.parse("2020-01-01T00:00:00Z").plusSeconds(round);
@@ -85,9 +84,7 @@ class ChargeConcurrencyIT extends AbstractPaymentsIT {
                     () -> charges.expireDue(t, 100).contains(id));
             assertThat(r.getKey() ^ r.getValue()).as("round " + round + " " + r).isTrue();
             assertThat(status(id)).isEqualTo(r.getKey() ? "PAYING" : "EXPIRED");
-            if (r.getKey()) paid++; else expired++;
         }
-        System.out.printf("paymentRacingExpiry: paying won %d, expiry won %d%n", paid, expired);
     }
 
     @Test
