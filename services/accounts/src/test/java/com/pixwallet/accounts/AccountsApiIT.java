@@ -286,4 +286,12 @@ class AccountsApiIT extends AbstractAccountsIT {
         Res m = call("POST", "/accounts", "{\"holderName\":\"Blank Cpf\",\"type\":\"MERCHANT\",\"cpf\":\"\",\"cnpj\":\"" + cnpj() + "\"}");
         assertThat(m.status()).isEqualTo(201);
     }
+
+    @Test
+    void springHttpErrorsKeepTheirStatus() throws Exception {
+        assertError(call("GET", "/nope", null), 404, "NOT_FOUND");
+        var b = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/accounts")).header("Accept", "application/xml").GET();
+        var r = HttpClient.newHttpClient().send(b.build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(r.statusCode()).isEqualTo(406);
+    }
 }

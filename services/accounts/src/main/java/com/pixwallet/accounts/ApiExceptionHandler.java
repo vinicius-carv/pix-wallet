@@ -1,11 +1,15 @@
 package com.pixwallet.accounts;
 
+import java.sql.SQLException;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.core.NestedExceptionUtils;
+import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.web.ErrorResponse;
 import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -43,7 +47,21 @@ class ApiExceptionHandler {
 
     @ExceptionHandler(Exception.class)
     ResponseEntity<Map<String, String>> unexpected(Exception e) {
-        log.error("Unhandled exception", e);
+        if (e instanceof ErrorResponse er) { // Spring's own HTTP errors (404, 406, ...) keep their status
+            int status = er.getStatusCode().value();
+            log.info("HTTP error status={} type={}", status, e.getClass().getSimpleName());
+            String code = status == 404 ? "NOT_FOUND" : status == 406 ? "NOT_ACCEPTABLE"
+                    : status < 500 ? "INVALID_REQUEST" : "INTERNAL_ERROR";
+            return body(HttpStatus.valueOf(status), code, status < 500 ? "Request not accepted" : "Unexpected error");
+        }
+        if (e instanceof DataAccessException) {
+            // Postgres detail text embeds CPF/CNPJ values: log class and SQLState only.
+            Throwable root = NestedExceptionUtils.getMostSpecificCause(e);
+            String state = root instanceof SQLException sql ? sql.getSQLState() : null;
+            log.error("Unhandled data access error type={} sqlState={}", e.getClass().getSimpleName(), state);
+        } else {
+            log.error("Unhandled exception", e);
+        }
         return body(HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Unexpected error");
     }
 
