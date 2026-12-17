@@ -65,22 +65,25 @@ class PostingServiceIT {
     /** Runs all tasks on real threads released at once by a start gate. */
     private <T> List<T> race(List<Callable<T>> tasks) throws Exception {
         var pool = Executors.newFixedThreadPool(tasks.size());
-        var ready = new CountDownLatch(tasks.size());
-        var gate = new CountDownLatch(1);
-        List<Future<T>> futures = new ArrayList<>();
-        for (var t : tasks) {
-            futures.add(pool.submit(() -> {
-                ready.countDown();
-                gate.await();
-                return t.call();
-            }));
+        try {
+            var ready = new CountDownLatch(tasks.size());
+            var gate = new CountDownLatch(1);
+            List<Future<T>> futures = new ArrayList<>();
+            for (var t : tasks) {
+                futures.add(pool.submit(() -> {
+                    ready.countDown();
+                    gate.await();
+                    return t.call();
+                }));
+            }
+            ready.await();
+            gate.countDown();
+            List<T> results = new ArrayList<>();
+            for (var f : futures) results.add(f.get(30, TimeUnit.SECONDS));
+            return results;
+        } finally {
+            pool.shutdownNow();
         }
-        ready.await();
-        gate.countDown();
-        List<T> results = new ArrayList<>();
-        for (var f : futures) results.add(f.get(30, TimeUnit.SECONDS));
-        pool.shutdown();
-        return results;
     }
 
     @Test
@@ -135,6 +138,18 @@ class PostingServiceIT {
         }
         assertThat(race(tasks)).allMatch(Posted.class::isInstance);
         assertThat(service.balance(a) + service.balance(b)).isEqualTo(200_000);
+    }
+
+    @Test
+    void crossTransfersBetweenNewAccountsDoNotDeadlock() throws Exception {
+        for (int i = 0; i < 50; i++) {
+            UUID x = UUID.randomUUID(), y = UUID.randomUUID();
+            UUID s1 = UUID.randomUUID(), s2 = UUID.randomUUID();
+            var r = race(List.<Callable<PostingOutcome>>of(
+                    () -> service.post(s1, x, y, 100), () -> service.post(s2, y, x, 100)));
+            assertThat(r).containsExactly(
+                    new Rejected(s1, "INSUFFICIENT_FUNDS"), new Rejected(s2, "INSUFFICIENT_FUNDS"));
+        }
     }
 
     @Test

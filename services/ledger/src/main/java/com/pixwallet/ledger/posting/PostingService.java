@@ -31,7 +31,8 @@ public class PostingService {
         var existing = find(sagaId);
         if (existing != null) return existing;
 
-        for (UUID id : new UUID[] {debit, credit}) {
+        // same order as Postgres uuid sort (unsigned bytes == hex string; UUID.compareTo is signed)
+        for (UUID id : debit.toString().compareTo(credit.toString()) < 0 ? new UUID[] {debit, credit} : new UUID[] {credit, debit}) {
             jdbc.sql("INSERT INTO balances (account_id, allow_negative) VALUES (?, ?) ON CONFLICT DO NOTHING")
                     .params(id, CASH_IN.equals(id))
                     .update();
