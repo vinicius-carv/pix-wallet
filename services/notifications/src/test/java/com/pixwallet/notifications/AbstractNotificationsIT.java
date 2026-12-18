@@ -22,6 +22,7 @@ import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.awaitility.Awaitility;
+import org.junit.jupiter.api.AfterEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -31,18 +32,23 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.web.client.RestClient;
+import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /** Singleton containers: started once per JVM, reaped by Ryuk; one Spring context shared by all ITs. */
-@SpringBootTest(classes = NotificationsApplication.class, properties = "spring.config.name=notifications,application",
+@SpringBootTest(classes = NotificationsApplication.class,
+        // delivery workers off by default: only the webhook delivery ITs turn them on, in their own contexts
+        properties = {"spring.config.name=notifications,application", "webhooks.enabled=false"},
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 public abstract class AbstractNotificationsIT {
 
     protected static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:17");
     protected static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:3.9.1");
+    protected static final GenericContainer<?> ELASTICMQ =
+            new GenericContainer<>("softwaremill/elasticmq-native:1.6.16").withExposedPorts(9324);
     protected static final JsonMapper TEST_JSON = JsonMapper.builder().build();
 
     protected record Stub(int status, String body) {}
@@ -54,6 +60,7 @@ public abstract class AbstractNotificationsIT {
     static {
         POSTGRES.start();
         KAFKA.start();
+        ELASTICMQ.start();
         try {
             ACCOUNTS = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         } catch (IOException e) {
@@ -80,6 +87,7 @@ public abstract class AbstractNotificationsIT {
         r.add("outbox.relay.interval", () -> "100ms");
         r.add("accounts.base-url", () -> "http://127.0.0.1:" + ACCOUNTS.getAddress().getPort());
         r.add("webhooks.allow-private-targets", () -> "false");
+        r.add("aws.sqs.endpoint", () -> "http://" + ELASTICMQ.getHost() + ":" + ELASTICMQ.getMappedPort(9324));
     }
 
     @Autowired
@@ -87,6 +95,12 @@ public abstract class AbstractNotificationsIT {
 
     @LocalServerPort
     protected int port;
+
+    /** Delivery rows are shared by every IT through the one database: leave none behind for a later worker. */
+    @AfterEach
+    void deleteDeliveries() {
+        jdbc.sql("DELETE FROM webhook_deliveries").update();
+    }
 
     protected static void stubAccount(UUID id, String type) {
         ACCOUNT_STUBS.put(id, new Stub(200, TEST_JSON.writeValueAsString(

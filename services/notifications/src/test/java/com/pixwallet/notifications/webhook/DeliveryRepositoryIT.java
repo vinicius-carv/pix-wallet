@@ -3,8 +3,6 @@ package com.pixwallet.notifications.webhook;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.pixwallet.notifications.AbstractNotificationsIT;
-import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -54,8 +52,7 @@ class DeliveryRepositoryIT extends AbstractNotificationsIT {
         assertThat(d.attempts()).isZero();
         assertThat(endpoints.find(m)).get().extracting(WebhookEndpointService.Endpoint::secret).isEqualTo("whsec_x");
 
-        Instant next = Instant.now().plus(1, ChronoUnit.HOURS);
-        tx.executeWithoutResult(s -> repo.recordFailure(id, 500, "boom", next));
+        assertThat(inTx(tx, () -> repo.recordFailure(id, 500, "boom", 3600, 86400))).isEqualTo("PENDING");
         assertThat(status(id)).isEqualTo("PENDING");
         assertThat(inTx(tx, () -> repo.lockDue(1000))).doesNotContain(id); // not due yet
         var row = jdbc.sql("SELECT attempts, last_status_code, last_error, enqueued FROM webhook_deliveries WHERE id = ?")
@@ -68,6 +65,23 @@ class DeliveryRepositoryIT extends AbstractNotificationsIT {
         assertThat(inTx(tx, () -> repo.lockForAttempt(id))).isEmpty(); // not PENDING anymore
         assertThat(jdbc.sql("SELECT delivered_at IS NOT NULL FROM webhook_deliveries WHERE id = ?").param(id)
                 .query(Boolean.class).single()).isTrue();
+    }
+
+    @Test
+    void failureBeyondGiveUpWindowMakesDeliveryDeadUsingDbTime() {
+        UUID id = create(configured(), "{}");
+        jdbc.sql("UPDATE webhook_deliveries SET created_at = now() - interval '23 hours 59 minutes' WHERE id = ?")
+                .param(id).update();
+        assertThat(inTx(tx, () -> repo.recordFailure(id, 503, "x", 30, 86400))).isEqualTo("PENDING"); // 23:59:30 < 24h
+        assertThat(inTx(tx, () -> repo.recordFailure(id, 503, "x", 120, 86400))).isEqualTo("DEAD");
+        assertThat(status(id)).isEqualTo("DEAD");
+    }
+
+    @Test
+    void lockForAttemptIgnoresRowsNotDueYet() {
+        UUID id = create(configured(), "{}");
+        tx.executeWithoutResult(s -> repo.recordFailure(id, 500, "x", 3600, 86400 * 7));
+        assertThat(inTx(tx, () -> repo.lockForAttempt(id))).isEmpty(); // a duplicate message must not skip the backoff
     }
 
     @Test

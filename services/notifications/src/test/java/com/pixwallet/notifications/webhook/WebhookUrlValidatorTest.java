@@ -34,6 +34,14 @@ class WebhookUrlValidatorTest {
             "http://[::1]/x",
             "http://[fd00::1]/x",
             "http://224.0.0.1/x",
+            "http://100.64.0.1/x",
+            "http://100.127.255.255/x",
+            "http://0.1.2.3/x",
+            "http://192.0.0.8/x",
+            "http://[::7f00:1]/x",
+            "http://[::a00:1]/x",
+            "http://[64:ff9b::7f00:1]/x",
+            "http://[64:ff9b::a9fe:a9fe]/x",
             "ftp://example.com",
             "https://user:pw@example.com",
             "https://nowhere.invalid/x",
@@ -51,6 +59,22 @@ class WebhookUrlValidatorTest {
         assertThat(strict.isValid(base + "a".repeat(2049 - base.length()))).isFalse();
         assertThat(strict.isValid(base + "a".repeat(2048 - base.length()))).isTrue();
         assertThat(strict.isValid(null)).isFalse();
+    }
+
+    @Test
+    void addressesJustOutsideTheBlockedRangesAreAccepted() {
+        assertThat(strict.isValid("http://100.63.255.255/x")).isTrue();
+        assertThat(strict.isValid("http://100.128.0.1/x")).isTrue();
+        assertThat(strict.isValid("http://192.0.1.1/x")).isTrue();
+        assertThat(strict.isValid("http://[64:ff9b::5db8:d70e]/x")).isTrue(); // NAT64 of 93.184.215.14
+    }
+
+    @Test
+    void blocksTargetOnlyWhenStrictAndResolvingInternal() {
+        assertThat(strict.blocksTarget("http://localhost:8080/x")).isTrue();
+        assertThat(strict.blocksTarget("https://example.com/x")).isFalse();
+        assertThat(strict.blocksTarget("https://nowhere.invalid/x")).isFalse(); // the send fails on its own
+        assertThat(lax.blocksTarget("http://localhost:8080/x")).isFalse();
     }
 
     @Test

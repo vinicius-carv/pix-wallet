@@ -18,3 +18,12 @@ spring:
 accounts.base-url: ${ACCOUNTS_BASE_URL:http://localhost:8081}
 webhooks.allow-private-targets: ${WEBHOOKS_ALLOW_PRIVATE_TARGETS:false}
 logging.structured.format.console: ecs
+aws.sqs.endpoint: ${AWS_SQS_ENDPOINT:}
+webhooks:
+  queue: webhook-deliveries
+  dlq: webhook-deliveries-dlq
+  backoff-base: 30s
+  backoff-cap: 1h
+  give-up-after: 24h
+  poll-wait: 1s
+spring.task.scheduling.pool.size: 2

@@ -46,16 +46,22 @@ public class DeliveryRepository {
         jdbc.sql("UPDATE webhook_deliveries SET enqueued = TRUE WHERE id = ?").param(id).update();
     }
 
-    /** PENDING only, skipping rows another worker holds. */
+    /** PENDING and due only (a duplicate message must not skip the backoff), skipping rows another worker holds. */
     public Optional<Delivery> lockForAttempt(UUID id) {
         return jdbc.sql("""
                 SELECT id, merchant_account_id, event_type, body, attempts, created_at FROM webhook_deliveries
-                WHERE id = ? AND status = 'PENDING' FOR UPDATE SKIP LOCKED""")
+                WHERE id = ? AND status = 'PENDING' AND next_attempt_at <= now() FOR UPDATE SKIP LOCKED""")
                 .param(id)
                 .query((rs, n) -> new Delivery(rs.getObject("id", UUID.class),
                         rs.getObject("merchant_account_id", UUID.class), rs.getString("event_type"),
                         rs.getString("body"), rs.getInt("attempts"), rs.getTimestamp("created_at").toInstant()))
                 .optional();
+    }
+
+    /** Plain read: PENDING and due, so an empty lockForAttempt means another transaction holds the row. */
+    public boolean isPendingAndDue(UUID id) {
+        return jdbc.sql("SELECT count(*) FROM webhook_deliveries WHERE id = ? AND status = 'PENDING' AND next_attempt_at <= now()")
+                .param(id).query(Integer.class).single() > 0;
     }
 
     public void recordSuccess(UUID id, int status) {
@@ -65,12 +71,21 @@ public class DeliveryRepository {
                 .param(status).param(id).update();
     }
 
-    /** Stays PENDING and becomes due again at {@code next}. */
-    public void recordFailure(UUID id, Integer status, String error, Instant next) {
-        jdbc.sql("""
+    /**
+     * One more failed attempt. All times are DB time: the delivery stays PENDING and becomes due in
+     * {@code delaySeconds}, unless that moment is past {@code created_at + giveUpSeconds}, then it is DEAD.
+     * @return the new status, PENDING or DEAD
+     */
+    public String recordFailure(UUID id, Integer status, String error, double delaySeconds, double giveUpSeconds) {
+        return jdbc.sql("""
                 UPDATE webhook_deliveries SET attempts = attempts + 1, last_status_code = ?, last_error = ?,
-                    next_attempt_at = ?, enqueued = FALSE WHERE id = ?""")
-                .param(status).param(error).param(Timestamp.from(next)).param(id).update();
+                    enqueued = FALSE,
+                    status = CASE WHEN now() + make_interval(secs => ?) > created_at + make_interval(secs => ?)
+                                  THEN 'DEAD' ELSE 'PENDING' END,
+                    next_attempt_at = now() + make_interval(secs => ?)
+                WHERE id = ? RETURNING status""")
+                .param(status).param(error).param(delaySeconds).param(giveUpSeconds).param(delaySeconds).param(id)
+                .query(String.class).single();
     }
 
     public void markDead(UUID id, Integer status, String error) {
