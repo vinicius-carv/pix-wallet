@@ -36,14 +36,16 @@ public class FraudCommandConsumer(IConfiguration cfg, DecisionStore store, IProd
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
                 catch (Exception e) when (IsDataError(e))
                 {
-                    await SendToDltAsync(r, "data error: " + e.GetType().Name, ct);
+                    try { await SendToDltAsync(r, "data error: " + e.GetType().Name, ct); }
+                    catch (Exception d) when (d is not OperationCanceledException)
+                    {
+                        await RetryLaterAsync(consumer, r, d);
+                        continue;
+                    }
                 }
                 catch (Exception e)
                 {
-                    // Transient: rewind to the failed offset and go back to polling, so the consumer stays in the group.
-                    log.LogWarning(e, "transient failure at {tpo}, retrying in 1s", r.TopicPartitionOffset);
-                    await Task.Delay(1000, CancellationToken.None);
-                    consumer.Seek(r.TopicPartitionOffset);
+                    await RetryLaterAsync(consumer, r, e);
                     continue;
                 }
                 // The decision is already stored; a failed commit only means safe (idempotent) redelivery.
@@ -54,9 +56,18 @@ public class FraudCommandConsumer(IConfiguration cfg, DecisionStore store, IProd
         finally { consumer.Close(); }
     }
 
+    /// Transient failure: rewind to the failed offset and go back to polling, so the consumer stays in the group.
+    private async Task RetryLaterAsync(IConsumer<string, string> consumer, ConsumeResult<string, string> r, Exception e)
+    {
+        log.LogWarning(e, "transient failure at {tpo}, retrying in 1s", r.TopicPartitionOffset);
+        await Task.Delay(1000, CancellationToken.None);
+        try { consumer.Seek(r.TopicPartitionOffset); }
+        catch (KafkaException k) { log.LogWarning("seek failed (partition revoked?): {reason}", k.Error.Reason); } // the new assignment resumes from the committed offset
+    }
+
     private static bool IsDataError(Exception e) =>
-        e is ArgumentException or FormatException or OverflowException
-        || e is Npgsql.PostgresException { SqlState: { } st } && (st.StartsWith("22") || st.StartsWith("23"));
+        (e is ArgumentException or FormatException or OverflowException)
+        || (e is Npgsql.PostgresException { SqlState: { } st } && (st.StartsWith("22") || st.StartsWith("23")));
 
     private Task SendToDltAsync(ConsumeResult<string, string> r, string reason, CancellationToken ct)
     {
