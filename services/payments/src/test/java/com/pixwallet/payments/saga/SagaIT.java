@@ -8,10 +8,6 @@ import com.pixwallet.payments.AbstractPaymentsIT;
 import java.time.Duration;
 import java.util.Map;
 import java.util.UUID;
-import org.apache.kafka.clients.producer.KafkaProducer;
-import org.apache.kafka.clients.producer.ProducerConfig;
-import org.apache.kafka.clients.producer.ProducerRecord;
-import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -26,15 +22,6 @@ class SagaIT extends AbstractPaymentsIT {
         var res = post("/deposits", "k-" + UUID.randomUUID(), Map.of("accountId", account, "amountCents", cents));
         assertThat(res.status()).isEqualTo(202);
         return UUID.fromString(res.body().path("transferId").asString());
-    }
-
-    void publish(EventEnvelope env) throws Exception {
-        try (var p = new KafkaProducer<String, String>(Map.of(
-                ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers(),
-                ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class,
-                ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class))) {
-            p.send(new ProducerRecord<>("ledger.events", env.aggregateId(), TEST_JSON.writeValueAsString(env))).get();
-        }
     }
 
     static EventEnvelope posted(UUID saga) {

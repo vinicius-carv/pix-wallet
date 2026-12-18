@@ -5,11 +5,17 @@
 Carteira digital no estilo PIX, construída como projeto de portfólio para demonstrar consistência
 em pagamentos distribuídos: saga orquestrada, outbox transacional, inbox para deduplicação,
 razão contábil de partidas dobradas com travas ordenadas e chaves de idempotência. A fatia 1
-(esta) cobre o caminho do dinheiro: contas e chaves PIX, depósito, transferência por chave PIX e
-consulta de saldo/extrato. Os serviços são Java 21 + Spring Boot, com PostgreSQL, Kafka e Redis.
+cobre o caminho do dinheiro: contas e chaves PIX, depósito, transferência por chave PIX e
+consulta de saldo/extrato. A fatia 2 (esta) acrescenta contas de lojista (CNPJ), cobranças por QR
+Code (BR Code simulado), pagamento de cobrança, estornos parciais, limite noturno de R$ 1.000,00
+por pessoa e uma interface web em React. A interface é "burra" de propósito: só envia o que o
+usuário digitou e mostra o que o backend responde; toda validação, limite e decisão fica nos
+serviços. Os serviços são Java 21 + Spring Boot, com PostgreSQL, Kafka e Redis.
 
-- Subir tudo: `docker compose --profile core up --build` (veja a seção "Run it" abaixo).
+- Subir tudo: `docker compose --profile core up --build` (veja a seção "Run it" abaixo); a interface web fica em http://localhost:8080.
 - Testes: `./gradlew build` (precisa de Docker, usa Testcontainers).
+- Escopo honesto: sem autenticação (fatia 5), sem tracing (fatia 4), sem webhooks/notificações (fatia 3). O BR Code é
+  simulado e não está registrado em nenhum PSP; nenhum dinheiro real é movido.
 - Visão geral em português da arquitetura e dos modos de falha: [docs/README.pt-BR.md](docs/README.pt-BR.md).
 - Documentação detalhada (em inglês): [arquitetura](docs/architecture.md), [fluxos de eventos](docs/event-flows.md),
   [modos de falha](docs/failure-modes.md), [ADRs](docs/adr/0001-orchestrated-saga.md).
@@ -17,30 +23,37 @@ consulta de saldo/extrato. Os serviços são Java 21 + Spring Boot, com PostgreS
 ## What it is
 
 A wallet where people hold a BRL balance, register PIX keys (CPF, email, phone, random) and send
-money to each other by key. The point of the project is not the UI (there is none yet) but the
-money path: every failure between "client clicked pay" and "ledger entries committed" has an
-explicit mechanism and an automated test.
+money to each other by key. Merchants (CNPJ) issue QR charges that people pay by pasting the BR Code,
+and can refund them partially. The point of the project is not the UI but the money path: every
+failure between "client clicked pay" and "ledger entries committed" has an explicit mechanism and an
+automated test. The web app is deliberately a thin client ([architecture](docs/architecture.md#thin-client)).
 
-Slice 1 contains three services and one shared library:
+Slice 2 contains three services, one shared library and a web app:
 
 | Part | Role | Data |
 |---|---|---|
-| `services/accounts` | Accounts, CPF validation, PIX key registry and key resolution | own Postgres DB `accounts` |
-| `services/payments` | Transfer and deposit saga (state machine), idempotency, timeout and cancel | own Postgres DB `payments`, Redis cache |
+| `services/accounts` | Person and merchant accounts, CPF/CNPJ validation, PIX key registry and key resolution | own Postgres DB `accounts` |
+| `services/payments` | Transfer, deposit, charge-payment and refund sagas, charge state machine and expiry, night limit, BR Code, idempotency, timeout and cancel | own Postgres DB `payments`, Redis cache |
 | `services/ledger` | Double-entry ledger, balances, post/cancel resolution, invariant check | own Postgres DB `ledger` |
 | `libs/messaging` | Event envelope, transactional outbox + polling relay, inbox | tables `outbox`, `inbox` in each service DB that uses it |
+| `web` | React + TypeScript single-page app served by nginx; sends input, renders backend answers | none |
 | `tests/system` | Cross-service failure tests (Testcontainers) | n/a |
 
-Not in slice 1 (see the spec for the roadmap): fraud check, night limit, QR charges, refunds,
-webhooks, authentication, tracing and metrics, front end.
+Not in slice 2 (see the spec for the roadmap): fraud check, webhooks and notifications (slice 3),
+tracing and metrics (slice 4), authentication (slice 5).
 
 ### Honest scope
 
 - **AWS infrastructure: code only, not deployed — arrives in slice 6.** Nothing in this repository
   runs on AWS today; everything runs locally with Docker Compose.
-- No authentication yet (arrives in slice 5). Services are bound to `127.0.0.1` by compose.
+- No authentication yet (arrives in slice 5). Services are bound to `127.0.0.1` by compose, and the
+  web app lets you pick any account.
 - No distributed tracing or metrics yet (slice 4). Logs are structured JSON and carry `saga_id` /
   `transfer_id`.
+- Webhooks, merchant notifications and the fraud check arrive in slice 3.
+- The BR Code follows the public EMV / BR Code layout (TLV fields, CRC16) but its URL is simulated and
+  it is not registered with any PSP or the Brazilian payment network. No real bank can pay it, and no
+  real money is involved anywhere ([ADR 0010](docs/adr/0010-br-code-format.md)).
 - See [Known limits (slice 1)](docs/failure-modes.md#known-limits-slice-1).
 
 ## Architecture
@@ -48,6 +61,7 @@ webhooks, authentication, tracing and metrics, front end.
 ```mermaid
 flowchart LR
     client([Client / curl])
+    web[web :8080<br/>nginx + React]
     subgraph accounts_svc[accounts :8081]
         A[accounts service]
     end
@@ -63,6 +77,10 @@ flowchart LR
     pdb[(Postgres: payments<br/>transfers, idempotency_keys,<br/>outbox, inbox)]
     ldb[(Postgres: ledger<br/>balances, postings, entries,<br/>outbox, inbox)]
 
+    client --> web
+    web -->|/api/accounts| A
+    web -->|/api/payments| P
+    web -->|/api/ledger| L
     client -->|REST| A
     client -->|REST + Idempotency-Key| P
     client -->|REST balance, entries| L
@@ -87,8 +105,8 @@ Requirements: Docker with Compose, and for tests a JDK 21 (the Gradle wrapper is
 docker compose --profile core up --build
 ```
 
-Host ports: accounts `8081`, payments `8082`, ledger `8083` (all bound to `127.0.0.1`); Postgres
-`5432`, Kafka `9092`, Redis `6379`.
+Host ports: web `8080`, accounts `8081`, payments `8082`, ledger `8083` (all bound to `127.0.0.1`);
+Postgres `5432`, Kafka `9092`, Redis `6379`. Open http://localhost:8080 for the web app.
 
 Known quirk: running the three image builds in parallel once failed on a Gradle distribution
 download timeout. If that happens, build the services one at a time and then start the stack:
@@ -158,6 +176,89 @@ curl -s localhost:8083/accounts/$ANA/entries
 Transfer statuses in slice 1: `POST_REQUESTED`, `CANCEL_REQUESTED` (non-terminal), `COMPLETED`,
 `REJECTED_FUNDS`, `FAILED` (terminal). See [event-flows.md](docs/event-flows.md).
 
+### Charges and refunds (slice 2)
+
+This continues on the same stack but with new accounts. **Run it on a fresh stack**
+(`docker compose --profile core down -v`, then `up`) **or change the CPF and CNPJ values**: they are
+unique, so a second run with the same documents answers `409 ACCOUNT_EXISTS` /
+`409 CNPJ_ALREADY_REGISTERED`. The IDs below come from one real run and differ every time. Every
+`POST` to payments needs an `Idempotency-Key`; a UUID is the usual choice.
+
+```bash
+# a person with a fresh CPF and a merchant (CNPJ with valid check digits)
+curl -s -X POST localhost:8081/accounts -H 'Content-Type: application/json' \
+  -d '{"holderName":"Carla Dias","cpf":"123.456.789-09"}'
+# {"accountId":"e3e9913f-6274-4199-b37d-63347cf5301a","holderName":"Carla Dias","type":"PERSON"}
+curl -s -X POST localhost:8081/accounts -H 'Content-Type: application/json' \
+  -d '{"holderName":"Loja Central","type":"MERCHANT","cnpj":"11.222.333/0001-81"}'
+# {"accountId":"4599ee25-9d04-4726-aa02-7a9cddf6d7ed","holderName":"Loja Central","type":"MERCHANT"}
+
+PERSON=e3e9913f-6274-4199-b37d-63347cf5301a; SHOP=4599ee25-9d04-4726-aa02-7a9cddf6d7ed
+
+# fund the person: R$ 500,00
+curl -s -X POST localhost:8082/deposits -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: 6f1d3a52-0c1e-4b57-9c53-0e0d6a1b7a01' -d "{\"accountId\":\"$PERSON\",\"amountCents\":50000}"
+# {"transferId":"5a099a19-748f-4f88-ae00-bd4943ebed1e","status":"POST_REQUESTED"}
+
+# the merchant creates a R$ 123,45 charge that expires in 60 minutes (the default)
+curl -s -X POST localhost:8082/charges -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: 2b8e41c7-5d0a-4f0e-8a3b-9c7d1e2f3a02' \
+  -d "{\"merchantAccountId\":\"$SHOP\",\"amountCents\":12345,\"description\":\"Pedido 42\"}"
+# {"chargeId":"c9bfe800-203c-42f7-9e87-da8f40cf71cd","merchantAccountId":"4599ee25-...","amountCents":12345,
+#  "description":"Pedido 42","status":"PENDING","expiresAt":"2026-12-17T21:09:59.867611Z","refundedCents":0,
+#  "refundableCents":0,"brCode":"00020101021226800014br.gov.bcb.pix2558pix.pixwallet.local/c/c9bfe800-...6304AACC",
+#  "paidByAccountId":null}
+CHARGE=c9bfe800-203c-42f7-9e87-da8f40cf71cd
+curl -s -o qr.png localhost:8082/charges/$CHARGE/qr.png      # 300x300 PNG of the brCode
+
+# the person pays by sending the BR Code (the "copia e cola" text, here read back from the charge)
+BRCODE=$(curl -s localhost:8082/charges/$CHARGE | sed 's/.*"brCode":"\([^"]*\)".*/\1/')
+curl -s -X POST localhost:8082/charge-payments -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: 9a4c7e10-3b2d-4c6f-b1a8-5d0e2f4a6b03' \
+  -d "{\"payerAccountId\":\"$PERSON\",\"brCode\":\"$BRCODE\"}"
+# {"transferId":"f047f1de-a946-427c-b35c-c5d03e39adb9","status":"POST_REQUESTED","chargeId":"c9bfe800-..."}
+
+curl -s localhost:8082/charges/$CHARGE     # status goes PENDING -> PAYING -> PAID
+# "status":"PAYING"  ...a moment later...  "status":"PAID","paidByAccountId":"e3e9913f-...","refundableCents":12345
+
+# the merchant refunds R$ 10,00 (partial refunds are allowed until the paid amount is used up)
+curl -s -X POST localhost:8082/charges/$CHARGE/refunds -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: 4d6f8a21-7c3e-4e90-a2b5-1f3a5c7e9b04' -d '{"amountCents":1000}'
+# {"transferId":"7136d250-d58a-40fb-8586-fdf58c283151","status":"POST_REQUESTED","chargeId":"c9bfe800-..."}
+curl -s localhost:8082/charges/$CHARGE
+# "status":"PAID","refundedCents":1000,"refundableCents":11345
+
+curl -s localhost:8083/accounts/$PERSON/balance   # {"accountId":"e3e9913f-...","balanceCents":38655}  = 50000 - 12345 + 1000
+curl -s localhost:8083/accounts/$SHOP/balance     # {"accountId":"4599ee25-...","balanceCents":11345}  = 12345 - 1000
+```
+
+Things the backend refuses, with the code you get: a wrong or tampered BR Code (`400 INVALID_BR_CODE`), a
+second payment of an already paid or paying charge (`409 CHARGE_NOT_PAYABLE`), a payment after expiry
+(`409 CHARGE_NOT_PAYABLE`), a refund above what was paid (`422 REFUND_EXCEEDS_PAID`), a refund of an unpaid
+charge (`422 CHARGE_NOT_REFUNDABLE`), a charge on a non-merchant account (`422 NOT_A_MERCHANT`), and a person
+spending more than R$ 1.000,00 between 20:00 and 06:00 São Paulo time (`422 NIGHT_LIMIT_EXCEEDED`).
+Charge statuses: `PENDING`, `PAYING`, `PAID`, `EXPIRED`. Refunds and charge payments are ordinary
+transfer sagas with the same statuses as above ([ADR 0008](docs/adr/0008-charges-reuse-transfer-saga.md)).
+
+## Web UI
+
+`docker compose --profile core up --build` also starts the web app at http://localhost:8080 (nginx serving
+a React + TypeScript build, proxying `/api/accounts`, `/api/payments` and `/api/ledger` to the services).
+There is no login: pick or create an account, then use the wallet (deposit, PIX keys, transfer, pay a BR
+Code, statement) or, for a merchant account, the merchant panel (create a charge, copy the BR Code, see
+the QR, refund). The screens are in Brazilian Portuguese.
+
+![Wallet screen: balance, deposit, transfer by PIX key, pay a BR Code, statement](docs/img/wallet.png)
+
+![Merchant screen: charge with QR code and copy-and-paste BR Code, status and refund](docs/img/merchant.png)
+
+The web app is a **thin client**: it sends what the user typed and shows what the backend answers. It
+never checks amounts, limits, balances, expiry, refundable amounts or BR Code contents, and it never
+decides which status is final; the backend returns `terminal` on transfers and `refundableCents` on
+charges for exactly that reason. Translating backend codes into Portuguese labels, formatting `R$ 1.234,56`,
+turning typed text into cents and generating one `Idempotency-Key` per submission are presentation, not
+business logic. Rationale and consequences: [architecture.md](docs/architecture.md#thin-client).
+
 ## Tests
 
 All integration tests use Testcontainers, so Docker must be running.
@@ -166,13 +267,14 @@ All integration tests use Testcontainers, so Docker must be running.
 ./gradlew build                          # everything, including the system suite (~1.5 min)
 ./gradlew :tests:system:test             # cross-service failure tests only
 ./gradlew :services:ledger:test          # per module: :services:accounts, :services:payments, :libs:messaging
+cd web && npm ci && npm test             # web app unit tests (Vitest, no Docker needed)
 ```
 
 The failure catalogue and the test that proves each entry is in [docs/failure-modes.md](docs/failure-modes.md).
 
 ## Documentation
 
-- [docs/architecture.md](docs/architecture.md): services, data ownership, sync vs async, technology choices
+- [docs/architecture.md](docs/architecture.md): services, data ownership, sync vs async, charge state machine, night limit, refunds, thin client, technology choices
 - [docs/event-flows.md](docs/event-flows.md): topics, events, saga states, sequence diagrams
 - [docs/failure-modes.md](docs/failure-modes.md): failure scenarios, mechanisms, signals, reproduction, tests
 - ADRs:
@@ -182,7 +284,10 @@ The failure catalogue and the test that proves each entry is in [docs/failure-mo
   [0004 ledger lock ordering](docs/adr/0004-ledger-lock-ordering.md),
   [0005 money as long centavos](docs/adr/0005-money-as-long-centavos.md),
   [0006 idempotency keys](docs/adr/0006-idempotency-keys.md),
-  [0007 post/cancel resolution](docs/adr/0007-post-cancel-resolution.md)
+  [0007 post/cancel resolution](docs/adr/0007-post-cancel-resolution.md),
+  [0008 charges reuse the transfer saga](docs/adr/0008-charges-reuse-transfer-saga.md),
+  [0009 night limit reservation](docs/adr/0009-night-limit-reservation.md),
+  [0010 BR Code format](docs/adr/0010-br-code-format.md)
 - [Português: visão geral](docs/README.pt-BR.md)
 - Design spec and slice plan: [spec](docs/superpowers/specs/2026-12-17-pix-wallet-design.md),
   [slice 1 plan](docs/superpowers/plans/2026-12-17-slice-1-core-money-path.md)

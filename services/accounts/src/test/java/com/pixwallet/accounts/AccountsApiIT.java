@@ -152,4 +152,146 @@ class AccountsApiIT extends AbstractAccountsIT {
         assertThat(r.status()).isEqualTo(422);
         assertThat(r.body().get("code").asString()).isEqualTo("AMBIGUOUS_KEY");
     }
+
+    static final AtomicInteger CNPJ_SEQ = new AtomicInteger(10_000_000);
+
+    /** Unique valid CNPJ: 8-digit root + 0001 branch + check digits. */
+    static String cnpj() {
+        String base = CNPJ_SEQ.incrementAndGet() + "0001";
+        int[] w1 = {5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2};
+        int[] w2 = {6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2};
+        int d1 = cnpjDigit(base, w1), d2 = cnpjDigit(base + d1, w2);
+        return base + d1 + d2;
+    }
+
+    static int cnpjDigit(String s, int[] w) {
+        int sum = 0;
+        for (int i = 0; i < w.length; i++) sum += (s.charAt(i) - '0') * w[i];
+        int r = sum % 11;
+        return r < 2 ? 0 : 11 - r;
+    }
+
+    String newMerchant(String name) throws Exception {
+        Res r = call("POST", "/accounts", "{\"holderName\":\"" + name + "\",\"type\":\"MERCHANT\",\"cnpj\":\"" + cnpj() + "\"}");
+        assertThat(r.status()).isEqualTo(201);
+        return r.body().get("accountId").asString();
+    }
+
+    @Test
+    void createMerchant() throws Exception {
+        String body = "{\"holderName\":\"Padaria Pão Bom\",\"type\":\"MERCHANT\",\"cnpj\":\"11.222.333/0001-81\"}";
+        Res r = call("POST", "/accounts", body);
+        assertThat(r.status()).isEqualTo(201);
+        assertThat(r.body().get("type").asString()).isEqualTo("MERCHANT");
+        String id = r.body().get("accountId").asString();
+        assertThat(call("GET", "/accounts/" + id, null).body().get("type").asString()).isEqualTo("MERCHANT");
+
+        Res dup = call("POST", "/accounts", body);
+        assertThat(dup.status()).isEqualTo(409);
+        assertThat(dup.body().get("code").asString()).isEqualTo("CNPJ_ALREADY_REGISTERED");
+
+        Res bad = call("POST", "/accounts", "{\"holderName\":\"X\",\"type\":\"MERCHANT\",\"cnpj\":\"11222333000180\"}");
+        assertThat(bad.status()).isEqualTo(400);
+        assertThat(bad.body().get("code").asString()).isEqualTo("INVALID_CNPJ");
+
+        Res cpfOnly = call("POST", "/accounts", "{\"holderName\":\"X\",\"type\":\"MERCHANT\",\"cpf\":\"" + cpf() + "\"}");
+        assertThat(cpfOnly.status()).isEqualTo(400);
+        assertThat(cpfOnly.body().get("code").asString()).isEqualTo("INVALID_CNPJ");
+
+        Res type = call("POST", "/accounts", "{\"holderName\":\"X\",\"type\":\"BANK\",\"cpf\":\"" + cpf() + "\"}");
+        assertThat(type.status()).isEqualTo(400);
+        assertThat(type.body().get("code").asString()).isEqualTo("INVALID_REQUEST");
+
+        Res blank = call("POST", "/accounts", "{\"holderName\":\"  \",\"cpf\":\"" + cpf() + "\"}");
+        assertThat(blank.status()).isEqualTo(400);
+        assertThat(blank.body().get("code").asString()).isEqualTo("INVALID_REQUEST");
+    }
+
+    @Test
+    void listAccounts() throws Exception {
+        newAccount("List A", cpf());
+        newAccount("List B", cpf());
+        String last = newAccount("List C", cpf());
+        Res r = call("GET", "/accounts?limit=2", null);
+        assertThat(r.status()).isEqualTo(200);
+        assertThat(r.body().size()).isEqualTo(2);
+        assertThat(r.body().get(0).get("accountId").asString()).isEqualTo(last);
+        assertThat(r.body().get(0).get("type").asString()).isEqualTo("PERSON");
+        assertThat(call("GET", "/accounts?limit=0", null).status()).isEqualTo(400);
+        assertThat(call("GET", "/accounts?limit=101", null).status()).isEqualTo(400);
+        assertThat(call("GET", "/accounts?limit=abc", null).body().get("code").asString()).isEqualTo("INVALID_REQUEST");
+        assertThat(call("GET", "/accounts", null).status()).isEqualTo(200);
+    }
+
+    @Test
+    void keysOfAccount() throws Exception {
+        String a = newAccount("Keys Owner", cpf());
+        assertThat(key(a, "EMAIL", "keys.owner@mail.com").status()).isEqualTo(201);
+        String random = key(a, "RANDOM", null).body().get("keyValue").asString();
+        Res r = call("GET", "/accounts/" + a + "/pix-keys", null);
+        assertThat(r.status()).isEqualTo(200);
+        assertThat(r.body().size()).isEqualTo(2);
+        assertThat(r.body().get(0).get("type").asString()).isEqualTo("EMAIL");
+        assertThat(r.body().get(0).get("value").asString()).isEqualTo("*".repeat(17) + "om");
+        assertThat(r.body().get(1).get("value").asString())
+                .isEqualTo("*".repeat(random.length() - 2) + random.substring(random.length() - 2));
+
+        Res missing = call("GET", "/accounts/" + java.util.UUID.randomUUID() + "/pix-keys", null);
+        assertThat(missing.status()).isEqualTo(404);
+        assertThat(missing.body().get("code").asString()).isEqualTo("ACCOUNT_NOT_FOUND");
+    }
+
+    @Test
+    void merchantCannotRegisterCpfKey() throws Exception {
+        String m = newMerchant("Mercado Sol");
+        Res cpfKey = key(m, "CPF", cpf());
+        assertThat(cpfKey.status()).isEqualTo(422);
+        assertThat(cpfKey.body().get("code").asString()).isEqualTo("CPF_KEY_NOT_ALLOWED");
+        assertThat(key(m, "EMAIL", "loja@sol.com").status()).isEqualTo(201);
+    }
+
+    Res raw(String method, String path, String json, String contentType) throws Exception {
+        var b = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path));
+        if (contentType != null) b.header("Content-Type", contentType);
+        b.method(method, json == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(json));
+        var r = HttpClient.newHttpClient().send(b.build(), HttpResponse.BodyHandlers.ofString());
+        return new Res(r.statusCode(), mapper.readTree(r.body()));
+    }
+
+    void assertError(Res r, int status, String code) {
+        assertThat(r.status()).isEqualTo(status);
+        assertThat(r.body().get("code").asString()).isEqualTo(code);
+    }
+
+    @Test
+    void malformedInputIsAlways4xxWithCode() throws Exception {
+        assertError(raw("POST", "/accounts", null, "application/json"), 400, "INVALID_REQUEST");
+        assertError(call("POST", "/accounts", "{\"holderName\":\"X\",\"cpf\":52998224725}"), 400, "INVALID_REQUEST");
+        assertError(call("POST", "/accounts", "{\"holderName\":\"X\",\"type\":{},\"cpf\":\"" + cpf() + "\"}"), 400, "INVALID_REQUEST");
+        assertThat(call("POST", "/accounts", "{\"holderName\":\"Null Type\",\"type\":null,\"cpf\":\"" + cpf() + "\"}")
+                .body().get("type").asString()).isEqualTo("PERSON");
+        assertError(call("GET", "/accounts?limit=", null), 400, "INVALID_REQUEST");
+        assertError(call("POST", "/accounts", "{\"holderName\":\"A\\u0000B\",\"cpf\":\"" + cpf() + "\"}"), 400, "INVALID_REQUEST");
+        String a = newAccount("Ctl Key", cpf());
+        assertError(key(a, "EMAIL", "a\\u0000b@mail.com"), 400, "INVALID_KEY");
+        assertError(call("GET", "/accounts/not-a-uuid", null), 400, "INVALID_REQUEST");
+        assertError(call("DELETE", "/accounts", null), 405, "METHOD_NOT_ALLOWED");
+        assertError(raw("POST", "/accounts", "x", "text/plain"), 415, "UNSUPPORTED_MEDIA_TYPE");
+    }
+
+    @Test
+    void blankUnusedDocumentFieldIsIgnored() throws Exception {
+        Res p = call("POST", "/accounts", "{\"holderName\":\"Blank Cnpj\",\"cpf\":\"" + cpf() + "\",\"cnpj\":\"\"}");
+        assertThat(p.status()).isEqualTo(201);
+        Res m = call("POST", "/accounts", "{\"holderName\":\"Blank Cpf\",\"type\":\"MERCHANT\",\"cpf\":\"\",\"cnpj\":\"" + cnpj() + "\"}");
+        assertThat(m.status()).isEqualTo(201);
+    }
+
+    @Test
+    void springHttpErrorsKeepTheirStatus() throws Exception {
+        assertError(call("GET", "/nope", null), 404, "NOT_FOUND");
+        var b = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/accounts")).header("Accept", "application/xml").GET();
+        var r = HttpClient.newHttpClient().send(b.build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(r.statusCode()).isEqualTo(406);
+    }
 }

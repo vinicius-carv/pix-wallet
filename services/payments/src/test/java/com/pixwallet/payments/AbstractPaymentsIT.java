@@ -3,7 +3,9 @@ package com.pixwallet.payments;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
 import java.nio.charset.StandardCharsets;
+import com.pixwallet.messaging.EventEnvelope;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -12,8 +14,14 @@ import java.util.function.Predicate;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringDeserializer;
+import org.apache.kafka.common.serialization.StringSerializer;
+import org.junit.jupiter.api.BeforeEach;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.MediaType;
@@ -27,7 +35,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /** Singleton containers: started once per JVM, reaped by Ryuk; one Spring context shared by all ITs. */
-@SpringBootTest(classes = PaymentsApplication.class, properties = "spring.config.name=payments,application", webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(classes = {PaymentsApplication.class, TestClockConfig.class}, properties = "spring.config.name=payments,application", webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 public abstract class AbstractPaymentsIT {
 
     protected static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:17");
@@ -57,14 +65,45 @@ public abstract class AbstractPaymentsIT {
         r.add("accounts.base-url", ACCOUNTS::baseUrl);
         r.add("saga.retry-after", () -> "200ms");
         r.add("saga.max-attempts", () -> "3");
+        // tests that move the clock run expiry explicitly via ChargeExpiryJob.runOnce()
+        r.add("charges.expiry.enabled", () -> "false");
     }
 
-    /** Makes accounts report {@code accountId} as existing, as the deposit path requires. */
+    /** Daytime (12:00 in Sao Paulo): no night limit unless a test moves the clock. */
+    protected static final Instant DAYTIME = Instant.parse("2026-12-17T15:00:00Z");
+
+    @Autowired
+    protected MutableClock clock;
+
+    @BeforeEach
+    void resetClock() {
+        clock.set(DAYTIME);
+    }
+
+    /** Makes accounts report {@code accountId} as an existing PERSON account. */
     protected static void stubAccount(UUID accountId) {
+        stubAccount(accountId, "PERSON");
+    }
+
+    protected static void stubAccount(UUID accountId, String type) {
+        stubAccount(accountId, type, "Test");
+    }
+
+    protected static void stubAccount(UUID accountId, String type, String holderName) {
         ACCOUNTS.stubFor(com.github.tomakehurst.wiremock.client.WireMock.get(
                         com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo("/accounts/" + accountId))
                 .willReturn(com.github.tomakehurst.wiremock.client.WireMock.okJson(
-                        "{\"accountId\":\"" + accountId + "\",\"holderName\":\"Test\",\"type\":\"PERSON\"}")));
+                        TEST_JSON.writeValueAsString(Map.of("accountId", accountId, "holderName", holderName, "type", type)))));
+    }
+
+    /** Plays the ledger: publishes a reply on ledger.events. */
+    protected static void publish(EventEnvelope env) throws Exception {
+        try (var p = new KafkaProducer<String, String>(Map.of(
+                ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers(),
+                ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class,
+                ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class))) {
+            p.send(new ProducerRecord<>("ledger.events", env.aggregateId(), TEST_JSON.writeValueAsString(env))).get();
+        }
     }
 
     @LocalServerPort
@@ -85,7 +124,7 @@ public abstract class AbstractPaymentsIT {
                 .exchange((req, res) -> toHttp(res.getStatusCode().value(), res.getBody().readAllBytes()));
     }
 
-    private static Http toHttp(int status, byte[] body) {
+    protected static Http toHttp(int status, byte[] body) {
         String s = new String(body, StandardCharsets.UTF_8);
         return new Http(status, s.isEmpty() ? null : TEST_JSON.readTree(s));
     }

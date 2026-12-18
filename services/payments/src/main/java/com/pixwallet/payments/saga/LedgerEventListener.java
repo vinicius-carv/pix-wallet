@@ -6,7 +6,7 @@ import com.pixwallet.messaging.outbox.OutboxWriter;
 import com.pixwallet.payments.transfer.TransferRepository;
 import com.pixwallet.payments.transfer.TransferRepository.Transfer;
 import com.pixwallet.payments.transfer.TransferStatus;
-import java.util.Map;
+import java.util.HashMap;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -18,8 +18,8 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * Applies ledger outcomes to sagas. Inbox dedupe, the conditional status update and the outgoing event
- * commit together; the offset is committed only after that transaction.
+ * Applies ledger outcomes to sagas. Inbox dedupe, the conditional status update, its side effects
+ * (compensation) and the outgoing event commit together; the offset is committed only after that transaction.
  */
 @Component
 public class LedgerEventListener {
@@ -31,14 +31,16 @@ public class LedgerEventListener {
     private final Inbox inbox;
     private final TransactionTemplate tx;
     private final JsonMapper mapper;
+    private final SagaSideEffects sideEffects;
 
-    public LedgerEventListener(
-            TransferRepository transfers, OutboxWriter outbox, Inbox inbox, TransactionTemplate tx, JsonMapper mapper) {
+    public LedgerEventListener(TransferRepository transfers, OutboxWriter outbox, Inbox inbox, TransactionTemplate tx,
+                               JsonMapper mapper, SagaSideEffects sideEffects) {
         this.transfers = transfers;
         this.outbox = outbox;
         this.inbox = inbox;
         this.tx = tx;
         this.mapper = mapper;
+        this.sideEffects = sideEffects;
     }
 
     @KafkaListener(topics = KafkaConfig.LEDGER_EVENTS, groupId = "payments")
@@ -70,7 +72,10 @@ public class LedgerEventListener {
                     return;
                 }
                 transfers.finish(sagaId, target, reason).ifPresentOrElse(
-                        t -> emit(t, env),
+                        t -> {
+                            sideEffects.onTerminal(t);
+                            emit(t, env);
+                        },
                         () -> log.info("ledger event {} ignored: saga unknown or already terminal eventId={}",
                                 env.type(), env.eventId()));
             });
@@ -82,12 +87,20 @@ public class LedgerEventListener {
 
     private void emit(Transfer t, EventEnvelope cause) {
         String id = t.id().toString();
-        EventEnvelope event = t.status() == TransferStatus.COMPLETED
-                ? EventEnvelope.of("TransferCompleted", id, Map.of("transferId", t.id(),
-                        "payerAccountId", t.payerAccountId(), "payeeAccountId", t.payeeAccountId(),
-                        "amountCents", t.amountCents()))
-                : EventEnvelope.of("TransferFailed", id, Map.of("transferId", t.id(),
-                        "status", t.status().name(), "reason", t.failureReason()));
+        var payload = new HashMap<String, Object>(); // chargeId is null for non-charge sagas
+        payload.put("transferId", t.id());
+        payload.put("kind", t.kind());
+        payload.put("chargeId", t.chargeId());
+        if (t.status() == TransferStatus.COMPLETED) {
+            payload.put("payerAccountId", t.payerAccountId());
+            payload.put("payeeAccountId", t.payeeAccountId());
+            payload.put("amountCents", t.amountCents());
+        } else {
+            payload.put("status", t.status().name());
+            payload.put("reason", t.failureReason());
+        }
+        EventEnvelope event = EventEnvelope.of(
+                t.status() == TransferStatus.COMPLETED ? "TransferCompleted" : "TransferFailed", id, payload);
         outbox.enqueue(KafkaConfig.PAYMENTS_EVENTS, id, event);
         log.info("saga {} on {} eventId={}", t.status(), cause.type(), cause.eventId());
     }

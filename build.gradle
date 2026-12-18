@@ -7,4 +7,5 @@ subprojects {
     group = 'com.pixwallet'
     version = '0.1.0'
     repositories { mavenCentral() }
+    tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
 }

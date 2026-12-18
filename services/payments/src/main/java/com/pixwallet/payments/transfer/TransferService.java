@@ -5,10 +5,17 @@ import com.pixwallet.messaging.outbox.OutboxWriter;
 import com.pixwallet.payments.idempotency.IdempotencyResult;
 import com.pixwallet.payments.idempotency.IdempotencyService;
 import com.pixwallet.payments.idempotency.StoredResponse;
+import com.pixwallet.payments.limit.NightLimitRepository;
+import com.pixwallet.payments.limit.NightWindow;
 import com.pixwallet.payments.saga.KafkaConfig;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
@@ -21,7 +28,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * Starts transfer and deposit sagas. Idempotency begin/abandon run outside the business transaction;
+ * Starts transfer, deposit and charge-payment sagas. Idempotency begin/abandon run outside the business transaction;
  * the transfer row, its first ledger command and the stored response commit in one transaction.
  */
 @Service
@@ -39,10 +46,16 @@ public class TransferService {
     private final TransactionTemplate tx;
     private final JsonMapper mapper;
     private final Duration retryAfter;
+    private final NightLimitRepository nightLimit;
+    private final Clock clock;
+    private final long nightLimitCents;
+    private final ZoneId nightLimitZone;
 
     public TransferService(IdempotencyService idempotency, AccountsClient accounts, TransferRepository transfers,
                            OutboxWriter outbox, TransactionTemplate tx, JsonMapper mapper,
-                           @Value("${saga.retry-after:5s}") Duration retryAfter) {
+                           @Value("${saga.retry-after:5s}") Duration retryAfter, NightLimitRepository nightLimit,
+                           Clock clock, @Value("${night-limit.cents}") long nightLimitCents,
+                           @Value("${night-limit.zone}") ZoneId nightLimitZone) {
         this.idempotency = idempotency;
         this.accounts = accounts;
         this.transfers = transfers;
@@ -50,6 +63,10 @@ public class TransferService {
         this.tx = tx;
         this.mapper = mapper;
         this.retryAfter = retryAfter;
+        this.nightLimit = nightLimit;
+        this.clock = clock;
+        this.nightLimitCents = nightLimitCents;
+        this.nightLimitZone = nightLimitZone;
     }
 
     public StoredResponse transfer(String key, JsonNode body) {
@@ -62,6 +79,9 @@ public class TransferService {
         long amount = body.path("amountCents").asLong();
 
         return idempotent(key, IdempotencyService.requestHash("POST", "/transfers", body), () -> {
+            var payerAccount = accounts.findAccount(payer);
+            if (payerAccount.isEmpty()) return store(key, error(404, "ACCOUNT_NOT_FOUND", "Payer account not found"));
+            boolean limited = "PERSON".equals(payerAccount.get().type());
             switch (accounts.resolve(pixKey)) {
                 case AccountsClient.Resolution.Rejected r -> {
                     log.info("PIX key {} not resolved: {}", mask(pixKey), r.body().path("code").asString());
@@ -69,7 +89,8 @@ public class TransferService {
                 }
                 case AccountsClient.Resolution.Found f when f.accountId().equals(payer) ->
                         { return store(key, error(422, "SAME_ACCOUNT", "Payer and payee are the same account")); }
-                case AccountsClient.Resolution.Found f -> { return start(key, "TRANSFER", payer, f.accountId(), amount); }
+                case AccountsClient.Resolution.Found f ->
+                        { return start(key, "TRANSFER", payer, f.accountId(), amount, null, limited, NO_GUARD); }
             }
         });
     }
@@ -83,8 +104,10 @@ public class TransferService {
 
         return idempotent(key, IdempotencyService.requestHash("POST", "/deposits", body), () -> {
             if (account.equals(CASH_IN)) return store(key, error(422, "SAME_ACCOUNT", "Cannot deposit into the system account"));
-            if (!accounts.accountExists(account)) return store(key, error(404, "ACCOUNT_NOT_FOUND", "Account not found"));
-            return start(key, "DEPOSIT", CASH_IN, account, amount);
+            if (accounts.findAccount(account).isEmpty()) {
+                return store(key, error(404, "ACCOUNT_NOT_FOUND", "Account not found"));
+            }
+            return start(key, "DEPOSIT", CASH_IN, account, amount, null, false, NO_GUARD);
         });
     }
 
@@ -98,11 +121,9 @@ public class TransferService {
     }
 
     /** Header and amount checks run before begin(), so a rejected request stores nothing and can be corrected. */
-    private StoredResponse validate(String key, JsonNode body) {
-        if (key == null || !IDEMPOTENCY_KEY.matcher(key).matches()) {
-            return error(400, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key header must be 1-64 chars of [A-Za-z0-9_-]");
-        }
-        if (body == null || !body.isObject()) return error(400, "INVALID_REQUEST", "JSON object body required");
+    public StoredResponse validate(String key, JsonNode body) {
+        StoredResponse invalid = validateRequest(key, body);
+        if (invalid != null) return invalid;
         JsonNode amount = body.path("amountCents");
         // integral only: a fractional amount must never be truncated into a different value
         if (!amount.isIntegralNumber() || !amount.canConvertToLong()
@@ -112,7 +133,16 @@ public class TransferService {
         return null;
     }
 
-    private StoredResponse idempotent(String key, String hash, Supplier<StoredResponse> work) {
+    /** Idempotency-Key header format and a JSON object body; runs before begin(). */
+    public StoredResponse validateRequest(String key, JsonNode body) {
+        if (key == null || !IDEMPOTENCY_KEY.matcher(key).matches()) {
+            return error(400, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key header must be 1-64 chars of [A-Za-z0-9_-]");
+        }
+        if (body == null || !body.isObject()) return error(400, "INVALID_REQUEST", "JSON object body required");
+        return null;
+    }
+
+    public StoredResponse idempotent(String key, String hash, Supplier<StoredResponse> work) {
         switch (idempotency.begin(key, hash)) {
             case IdempotencyResult.Replay r -> { return r.response(); }
             case IdempotencyResult.InProgress i -> {
@@ -133,33 +163,62 @@ public class TransferService {
         }
     }
 
-    private StoredResponse store(String key, StoredResponse response) {
+    public StoredResponse store(String key, StoredResponse response) {
         tx.executeWithoutResult(s -> idempotency.complete(key, response));
         return response;
     }
 
-    private StoredResponse start(String key, String kind, UUID payer, UUID payee, long amount) {
+    /** A first saga step run in the start transaction: null to go on, or the refusal to store. */
+    public static final BiFunction<UUID, Instant, StoredResponse> NO_GUARD = (transferId, now) -> null;
+
+    /**
+     * Starts a saga. {@code guard} runs first in the transaction with the new transfer id and the clock's now
+     * (charge payments claim the charge there). With {@code nightLimited} (a PERSON payer on a limited kind) and
+     * now inside a night window, the reservation commits with the saga row, its command and the stored response.
+     * A refusal (guard or 422 NIGHT_LIMIT_EXCEEDED) rolls back every change of that transaction and is then
+     * stored on its own, so no saga row is written.
+     */
+    public StoredResponse start(String key, String kind, UUID payer, UUID payee, long amount, UUID chargeId,
+                                boolean nightLimited, BiFunction<UUID, Instant, StoredResponse> guard) {
         UUID id = UUID.randomUUID();
-        StoredResponse accepted = new StoredResponse(202, mapper.createObjectNode()
-                .put("transferId", id.toString()).put("status", TransferStatus.POST_REQUESTED.name()));
+        Instant now = clock.instant();
+        LocalDate window = nightLimited ? NightWindow.of(now, nightLimitZone).orElse(null) : null;
+        var acceptedBody = mapper.createObjectNode()
+                .put("transferId", id.toString()).put("status", TransferStatus.POST_REQUESTED.name());
+        if (chargeId != null) acceptedBody.put("chargeId", chargeId.toString());
+        StoredResponse accepted = new StoredResponse(202, acceptedBody);
         MDC.put("saga_id", id.toString());
         MDC.put("transfer_id", id.toString());
         try {
-            tx.executeWithoutResult(s -> {
-                transfers.insert(id, kind, payer, payee, amount, retryAfter);
+            StoredResponse result = tx.execute(s -> {
+                StoredResponse refused = guard.apply(id, now);
+                if (refused == null && window != null && !nightLimit.reserve(payer, window, amount, nightLimitCents)) {
+                    refused = error(422, "NIGHT_LIMIT_EXCEEDED", "Night limit exceeded for this account (20:00-06:00)");
+                }
+                if (refused != null) {
+                    s.setRollbackOnly();
+                    return refused;
+                }
+                transfers.insert(id, kind, payer, payee, amount, chargeId, window, now, retryAfter);
                 // key = debit account: all commands touching one payer stay ordered on one partition
                 outbox.enqueue(KafkaConfig.LEDGER_COMMANDS, payer.toString(), postRequested(id, payer, payee, amount));
                 idempotency.complete(key, accepted);
+                return accepted;
             });
-            log.info("{} saga started amountCents={}", kind, amount);
+            if (result == accepted) {
+                log.info("{} saga started amountCents={} nightWindow={}", kind, amount, window);
+                return result;
+            }
+            log.info("{} refused: {} amountCents={} nightWindow={}", kind, result.body().path("code").asString(),
+                    amount, window);
+            return store(key, result);
         } finally {
             MDC.remove("saga_id");
             MDC.remove("transfer_id");
         }
-        return accepted;
     }
 
-    private static UUID uuid(JsonNode body, String field) {
+    public static UUID uuid(JsonNode body, String field) {
         JsonNode n = body.path(field);
         if (!n.isString()) return null;
         try {
@@ -169,7 +228,7 @@ public class TransferService {
         }
     }
 
-    StoredResponse error(int status, String code, String message) {
+    public StoredResponse error(int status, String code, String message) {
         return new StoredResponse(status, mapper.createObjectNode().put("code", code).put("message", message));
     }
 

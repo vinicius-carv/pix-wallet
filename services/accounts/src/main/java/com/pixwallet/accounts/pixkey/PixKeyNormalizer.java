@@ -9,6 +9,7 @@ public final class PixKeyNormalizer {
     /** @throws IllegalArgumentException when the value cannot be a key of this type */
     public static String normalize(KeyType type, String raw) {
         if (raw == null) throw new IllegalArgumentException("value is required");
+        if (raw.chars().anyMatch(Character::isISOControl)) throw new IllegalArgumentException("control characters");
         return switch (type) {
             case EMAIL -> {
                 String e = raw.trim().toLowerCase();

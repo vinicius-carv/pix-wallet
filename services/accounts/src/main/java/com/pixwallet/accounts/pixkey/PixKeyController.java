@@ -26,6 +26,11 @@ class PixKeyController {
         return keys.register(id, req.type(), req.value());
     }
 
+    @GetMapping("/accounts/{id}/pix-keys")
+    java.util.List<PixKeyService.Listed> list(@PathVariable UUID id) {
+        return keys.list(id);
+    }
+
     @GetMapping("/pix-keys/{value}")
     PixKeyService.Resolved resolve(@PathVariable String value) {
         return keys.resolve(value);

@@ -2,6 +2,7 @@ package com.pixwallet.payments.transfer;
 
 import java.time.Duration;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
@@ -12,7 +13,7 @@ import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
-/** Resolves PIX keys through the accounts service. */
+/** Resolves PIX keys and accounts through the accounts service. */
 @Component
 public class AccountsClient {
 
@@ -72,15 +73,22 @@ public class AccountsClient {
         }
     }
 
-    /** True/false only on a definitive answer (200, or 404 ACCOUNT_NOT_FOUND); anything else stays retryable. */
-    public boolean accountExists(UUID accountId) {
+    public record AccountInfo(UUID accountId, String holderName, String type) {}
+
+    /** Present/empty only on a definitive answer (200, or 404 ACCOUNT_NOT_FOUND); anything else stays retryable. */
+    public Optional<AccountInfo> findAccount(UUID accountId) {
         try {
             return rest.get().uri("/accounts/{id}", accountId).exchange((req, res) -> {
                 int status = res.getStatusCode().value();
                 if (status == 200) {
                     // parse to prove it is an account body, not some proxy's 200
-                    UUID.fromString(mapper.readTree(res.getBody()).path("accountId").asString());
-                    return true;
+                    JsonNode body = mapper.readTree(res.getBody());
+                    String type = body.path("type").asString(null);
+                    if (!"PERSON".equals(type) && !"MERCHANT".equals(type)) {
+                        throw new AccountsUnavailableException("accounts answered an unknown account type", null);
+                    }
+                    return Optional.of(new AccountInfo(UUID.fromString(body.path("accountId").asString()),
+                            body.path("holderName").asString(null), type));
                 }
                 if (status == 404) {
                     JsonNode body;
@@ -89,7 +97,9 @@ public class AccountsClient {
                     } catch (JacksonException e) {
                         body = null;
                     }
-                    if (body != null && "ACCOUNT_NOT_FOUND".equals(body.path("code").asString(null))) return false;
+                    if (body != null && "ACCOUNT_NOT_FOUND".equals(body.path("code").asString(null))) {
+                        return Optional.<AccountInfo>empty();
+                    }
                 }
                 throw new AccountsUnavailableException("accounts answered " + status, null);
             });
