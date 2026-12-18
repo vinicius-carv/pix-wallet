@@ -113,7 +113,7 @@ class MoneyPathSystemTest {
 
         bean(PAYMENTS, OutboxRelay.class).pause();
         String id = accepted(transfer(ana, key, 2_500, newKey()));
-        assertThat(status(id)).isEqualTo("POST_REQUESTED");
+        assertThat(status(id)).isEqualTo("FRAUD_PENDING"); // the fraud command is what sits in the outbox
         SystemHarness.stop(PAYMENTS);
 
         SystemHarness.start(PAYMENTS, "outbox.relay.enabled=true");
@@ -136,14 +136,18 @@ class MoneyPathSystemTest {
         try {
             id = accepted(transfer(ana, key, 2_500, newKey()));
             Thread.sleep(30_000);
-            assertThat(status(id)).isIn("POST_REQUESTED", "CANCEL_REQUESTED");
+            assertThat(status(id)).isIn("FRAUD_PENDING", "POST_REQUESTED", "CANCEL_REQUESTED");
         } finally {
             SystemHarness.unpauseKafka();
         }
 
-        awaitStatus(id, "COMPLETED", 60);
-        assertThat(debits(ana)).isEqualTo(1);
-        assertThat(balance(ana)).isEqualTo(7_500);
+        // the fraud step fails closed: a 30s outage may exhaust its attempts (FAILED, no money moved) or the
+        // verdict may arrive first (COMPLETED); either way money moves exactly once or not at all
+        await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(200))
+                .until(() -> TERMINAL.contains(status(id)));
+        boolean done = status(id).equals("COMPLETED");
+        assertThat(debits(ana)).isEqualTo(done ? 1 : 0);
+        assertThat(balance(ana)).isEqualTo(done ? 7_500 : 10_000);
     }
 
     /**
