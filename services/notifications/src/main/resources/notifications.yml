@@ -26,4 +26,5 @@ webhooks:
   backoff-cap: 1h
   give-up-after: 24h
   poll-wait: 1s
+  requeue-after: 5m
 spring.task.scheduling.pool.size: 2

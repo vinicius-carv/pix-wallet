@@ -29,7 +29,7 @@ import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
 
 /** Workers run in this context only (own queues), and the context is closed afterwards so no worker lingers. */
 @TestPropertySource(properties = {"webhooks.enabled=true", "webhooks.queue=it-deliveries", "webhooks.dlq=it-deliveries-dlq",
-        "webhooks.backoff-base=200ms", "webhooks.backoff-cap=1s", "webhooks.give-up-after=60s", "webhooks.poll-wait=1s"})
+        "webhooks.backoff-base=200ms", "webhooks.backoff-cap=1s", "webhooks.give-up-after=60s", "webhooks.poll-wait=1s", "webhooks.requeue-after=5m"})
 @Import(WebhookDeliveryIT.AllowPrivate.class)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class WebhookDeliveryIT extends AbstractNotificationsIT {
@@ -180,6 +180,60 @@ class WebhookDeliveryIT extends AbstractNotificationsIT {
                 assertThat((String) r.get("last_error")).contains("timeout");
                 assertThat(r).containsEntry("status", "PENDING");
             });
+        }
+    }
+
+    @Test
+    void queueCarriesRedrivePolicyToTheDlq() {
+        var attrs = sqs.getQueueAttributes(b -> b.queueUrl(queues.queueUrl())
+                .attributeNames(software.amazon.awssdk.services.sqs.model.QueueAttributeName.REDRIVE_POLICY)).attributes();
+        String policy = attrs.get(software.amazon.awssdk.services.sqs.model.QueueAttributeName.REDRIVE_POLICY);
+        assertThat(policy).contains("it-deliveries-dlq").containsPattern("\"maxReceiveCount\"\\s*:\\s*\"?5\"?");
+    }
+
+    @Test
+    void rowWhoseQueueMessageWasLostIsRequeuedAfterTheLease() throws Exception {
+        try (var stub = new Merchant(n -> 200, 0)) {
+            UUID id = delivery(merchant(stub.url(), "whsec_x"), "0");
+            // marked enqueued long ago, and no message exists
+            jdbc.sql("UPDATE webhook_deliveries SET enqueued = TRUE, enqueued_at = now() - interval '10 minutes' WHERE id = ?")
+                    .param(id).update();
+
+            awaitStatus(id, "DELIVERED", 20);
+            assertThat(stub.hits).hasSize(1);
+        }
+    }
+
+    @Test
+    void trickledBodyPastTheRequestTimeoutIsATimeoutFailure() throws Exception {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(Executors.newCachedThreadPool());
+        server.createContext("/h", ex -> {
+            try {
+                ex.sendResponseHeaders(200, 100); // headers at once, then a body that never completes in time
+                var out = ex.getResponseBody();
+                for (int i = 0; i < 100; i++) {
+                    out.write('x');
+                    out.flush();
+                    Thread.sleep(200);
+                }
+            } catch (Exception ignored) {
+                // client cancelled
+            } finally {
+                ex.close();
+            }
+        });
+        server.start();
+        try {
+            UUID id = delivery(merchant("http://127.0.0.1:" + server.getAddress().getPort() + "/h", "whsec_x"), "0");
+            Awaitility.await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> {
+                var r = row(id);
+                assertThat((Integer) r.get("attempts")).isGreaterThanOrEqualTo(1);
+                assertThat((String) r.get("last_error")).contains("timeout");
+                assertThat(r).containsEntry("status", "PENDING");
+            });
+        } finally {
+            server.stop(0);
         }
     }
 

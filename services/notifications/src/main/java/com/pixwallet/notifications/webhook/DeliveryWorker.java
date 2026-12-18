@@ -10,9 +10,13 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -64,6 +68,12 @@ class DeliveryWorker {
         this.backoffCap = backoffCap;
         this.giveUpAfter = giveUpAfter;
         this.pollWaitSeconds = (int) Math.min(20, pollWait.toSeconds());
+    }
+
+    @PreDestroy
+    void shutdown() throws InterruptedException {
+        pool.shutdown();
+        pool.awaitTermination(10, TimeUnit.SECONDS); // unfinished messages are redelivered anyway
     }
 
     @Scheduled(fixedDelay = 100)
@@ -133,7 +143,17 @@ class DeliveryWorker {
                         .header("X-Event-Type", delivery.eventType())
                         .header("X-Signature", WebhookSigner.sign(endpoint.secret(), t, delivery.body()))
                         .POST(HttpRequest.BodyPublishers.ofString(delivery.body())).build();
-                status = http.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
+                // request.timeout() ends at the response headers; get() bounds headers plus a trickling body
+                var call = http.sendAsync(request, HttpResponse.BodyHandlers.discarding());
+                try {
+                    status = call.get(5, TimeUnit.SECONDS).statusCode();
+                } catch (TimeoutException e) {
+                    call.cancel(true);
+                    throw new HttpTimeoutException("total time exceeded");
+                } catch (ExecutionException e) {
+                    if (e.getCause() instanceof java.io.IOException io) throw io;
+                    throw new IllegalStateException(e.getCause());
+                }
                 if (status >= 200 && status < 300) {
                     repo.recordSuccess(id, status);
                     return false;

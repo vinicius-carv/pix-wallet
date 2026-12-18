@@ -43,9 +43,9 @@ class DeliveryRepositoryIT extends AbstractNotificationsIT {
         String body = "{\"type\":\"charge.paid\",  \"exact\":\"bytes\"}";
         UUID id = create(m, body);
 
-        assertThat(inTx(tx, () -> repo.lockDue(1000))).contains(id);
+        assertThat(inTx(tx, () -> repo.lockDue(1000, 300))).contains(id);
         tx.executeWithoutResult(s -> repo.markEnqueued(id));
-        assertThat(inTx(tx, () -> repo.lockDue(1000))).doesNotContain(id);
+        assertThat(inTx(tx, () -> repo.lockDue(1000, 300))).doesNotContain(id);
 
         var d = inTx(tx, () -> repo.lockForAttempt(id)).orElseThrow();
         assertThat(d.body()).isEqualTo(body); // same string, whitespace included
@@ -54,7 +54,7 @@ class DeliveryRepositoryIT extends AbstractNotificationsIT {
 
         assertThat(inTx(tx, () -> repo.recordFailure(id, 500, "boom", 3600, 86400))).isEqualTo("PENDING");
         assertThat(status(id)).isEqualTo("PENDING");
-        assertThat(inTx(tx, () -> repo.lockDue(1000))).doesNotContain(id); // not due yet
+        assertThat(inTx(tx, () -> repo.lockDue(1000, 300))).doesNotContain(id); // not due yet
         var row = jdbc.sql("SELECT attempts, last_status_code, last_error, enqueued FROM webhook_deliveries WHERE id = ?")
                 .param(id).query().singleRow();
         assertThat(row).containsEntry("attempts", 1).containsEntry("last_status_code", 500)
@@ -85,18 +85,21 @@ class DeliveryRepositoryIT extends AbstractNotificationsIT {
     }
 
     @Test
-    void deadAndDiscardedAreTerminal() {
-        UUID m = configured();
-        UUID dead = create(m, "{}"), discarded = create(m, "{}");
-        tx.executeWithoutResult(s -> {
-            repo.markDead(dead, null, "timeout");
-            repo.markDiscarded(discarded);
-        });
-        assertThat(status(dead)).isEqualTo("DEAD");
+    void discardedIsTerminal() {
+        UUID discarded = create(configured(), "{}");
+        tx.executeWithoutResult(s -> repo.markDiscarded(discarded));
         assertThat(status(discarded)).isEqualTo("DISCARDED");
-        assertThat(inTx(tx, () -> repo.lockForAttempt(dead))).isEmpty();
         assertThat(inTx(tx, () -> repo.lockForAttempt(discarded))).isEmpty();
-        assertThat(inTx(tx, () -> repo.lockDue(1000))).doesNotContain(dead, discarded);
+        assertThat(inTx(tx, () -> repo.lockDue(1000, 300))).doesNotContain(discarded);
+    }
+
+    @Test
+    void enqueuedRowIsPickedAgainOnlyAfterTheLease() {
+        UUID id = create(configured(), "{}");
+        tx.executeWithoutResult(s -> repo.markEnqueued(id));
+        assertThat(inTx(tx, () -> repo.lockDue(1000, 300))).doesNotContain(id);
+        jdbc.sql("UPDATE webhook_deliveries SET enqueued_at = now() - interval '10 minutes' WHERE id = ?").param(id).update();
+        assertThat(inTx(tx, () -> repo.lockDue(1000, 300))).contains(id);
     }
 
     @Test

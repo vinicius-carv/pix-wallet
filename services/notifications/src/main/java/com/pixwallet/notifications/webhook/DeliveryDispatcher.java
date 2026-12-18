@@ -3,6 +3,7 @@ package com.pixwallet.notifications.webhook;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -20,8 +21,11 @@ class DeliveryDispatcher {
     private final SqsClient sqs;
     private final WebhookQueues queues;
     private final TransactionTemplate tx;
+    private final double requeueAfterSeconds;
 
-    DeliveryDispatcher(DeliveryRepository repo, SqsClient sqs, WebhookQueues queues, TransactionTemplate tx) {
+    DeliveryDispatcher(DeliveryRepository repo, SqsClient sqs, WebhookQueues queues, TransactionTemplate tx,
+                       @Value("${webhooks.requeue-after:5m}") java.time.Duration requeueAfter) {
+        this.requeueAfterSeconds = requeueAfter.toMillis() / 1000.0;
         this.repo = repo;
         this.sqs = sqs;
         this.queues = queues;
@@ -33,7 +37,7 @@ class DeliveryDispatcher {
         try {
             // a failed send throws, rolling back markEnqueued: the rows are picked up again on the next tick
             tx.executeWithoutResult(s -> {
-                for (UUID id : repo.lockDue(50)) {
+                for (UUID id : repo.lockDue(50, requeueAfterSeconds)) {
                     sqs.sendMessage(b -> b.queueUrl(queues.queueUrl()).messageBody(id.toString()));
                     repo.markEnqueued(id);
                 }

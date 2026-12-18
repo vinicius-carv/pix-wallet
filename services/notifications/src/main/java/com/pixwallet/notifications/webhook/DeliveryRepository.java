@@ -33,17 +33,21 @@ public class DeliveryRepository {
                 .update() == 1;
     }
 
-    /** Due and not yet queued; the row locks last until the caller's transaction ends. */
-    public List<UUID> lockDue(int limit) {
+    /**
+     * Due and not yet queued, or queued longer than the lease ago (the message may be lost); the row locks last
+     * until the caller's transaction ends.
+     */
+    public List<UUID> lockDue(int limit, double requeueAfterSeconds) {
         return jdbc.sql("""
                 SELECT id FROM webhook_deliveries
-                WHERE status = 'PENDING' AND NOT enqueued AND next_attempt_at <= now()
+                WHERE status = 'PENDING' AND next_attempt_at <= now()
+                  AND (NOT enqueued OR enqueued_at < now() - make_interval(secs => ?))
                 ORDER BY next_attempt_at LIMIT ? FOR UPDATE SKIP LOCKED""")
-                .param(limit).query(UUID.class).list();
+                .param(requeueAfterSeconds).param(limit).query(UUID.class).list();
     }
 
     public void markEnqueued(UUID id) {
-        jdbc.sql("UPDATE webhook_deliveries SET enqueued = TRUE WHERE id = ?").param(id).update();
+        jdbc.sql("UPDATE webhook_deliveries SET enqueued = TRUE, enqueued_at = now() WHERE id = ?").param(id).update();
     }
 
     /** PENDING and due only (a duplicate message must not skip the backoff), skipping rows another worker holds. */
@@ -80,19 +84,12 @@ public class DeliveryRepository {
         return jdbc.sql("""
                 UPDATE webhook_deliveries SET attempts = attempts + 1, last_status_code = ?, last_error = ?,
                     enqueued = FALSE,
-                    status = CASE WHEN now() + make_interval(secs => ?) > created_at + make_interval(secs => ?)
+                    status = CASE WHEN clock_timestamp() + make_interval(secs => ?) > created_at + make_interval(secs => ?)
                                   THEN 'DEAD' ELSE 'PENDING' END,
-                    next_attempt_at = now() + make_interval(secs => ?)
+                    next_attempt_at = clock_timestamp() + make_interval(secs => ?)
                 WHERE id = ? RETURNING status""")
                 .param(status).param(error).param(delaySeconds).param(giveUpSeconds).param(delaySeconds).param(id)
                 .query(String.class).single();
-    }
-
-    public void markDead(UUID id, Integer status, String error) {
-        jdbc.sql("""
-                UPDATE webhook_deliveries SET status = 'DEAD', attempts = attempts + 1, last_status_code = ?,
-                    last_error = ?, enqueued = FALSE WHERE id = ?""")
-                .param(status).param(error).param(id).update();
     }
 
     /** The webhook was removed before the attempt: never retried. */
