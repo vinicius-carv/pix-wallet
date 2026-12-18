@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/Fraud/Fraud.csproj" />
+  <Project Path="tests/Fraud.Tests/Fraud.Tests.csproj" />
+</Solution>

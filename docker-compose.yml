@@ -91,6 +91,16 @@ services:
       accounts: { condition: service_healthy }
     healthcheck: *app-health
 
+  fraud:
+    build: { context: services/fraud }
+    profiles: [core]
+    environment:
+      ConnectionStrings__Fraud: Host=postgres;Database=fraud;Username=pix;Password=pix
+      Kafka__BootstrapServers: kafka:19092
+    depends_on:
+      postgres: { condition: service_healthy }
+      kafka: { condition: service_healthy }
+
   web:
     build: { context: ., dockerfile: web/Dockerfile }
     profiles: [core]

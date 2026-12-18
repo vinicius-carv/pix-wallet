@@ -37,3 +37,11 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+  fraud:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet test services/fraud/Fraud.slnx
