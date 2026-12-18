@@ -2,3 +2,4 @@ CREATE DATABASE accounts;
 CREATE DATABASE payments;
 CREATE DATABASE ledger;
 CREATE DATABASE fraud;
+CREATE DATABASE notifications;

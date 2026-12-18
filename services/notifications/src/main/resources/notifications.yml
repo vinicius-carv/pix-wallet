@@ -1,0 +1,20 @@
+spring:
+  application.name: notifications
+  datasource:
+    url: ${NOTIFICATIONS_DB_URL:jdbc:postgresql://localhost:5432/notifications}
+    username: ${DB_USER:pix}
+    password: ${DB_PASSWORD:pix}
+  flyway.locations: classpath:db/notifications,classpath:db/messaging
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:9092}
+    consumer:
+      group-id: notifications
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+accounts.base-url: ${ACCOUNTS_BASE_URL:http://localhost:8081}
+webhooks.allow-private-targets: ${WEBHOOKS_ALLOW_PRIVATE_TARGETS:false}
+logging.structured.format.console: ecs
