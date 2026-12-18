@@ -74,7 +74,7 @@ class TransferApiIT extends AbstractPaymentsIT {
         var res = post("/transfers", key(), body(payer, pix, 1234));
 
         assertThat(res.status()).isEqualTo(202);
-        assertThat(res.body().path("status").asString()).isEqualTo("POST_REQUESTED");
+        assertThat(res.body().path("status").asString()).isEqualTo("FRAUD_PENDING");
         UUID transferId = UUID.fromString(res.body().path("transferId").asString());
 
         var cmds = read("ledger.commands", ofType("LedgerPostRequested", transferId), 1);
@@ -384,9 +384,10 @@ class TransferApiIT extends AbstractPaymentsIT {
         UUID id = transferId(post("/transfers", key(), body(payer, pix, 500)));
 
         var view = httpGet("/transfers/" + id);
-        assertThat(view.body().path("status").asString()).isEqualTo("POST_REQUESTED");
+        assertThat(view.body().path("status").asString()).isIn("FRAUD_PENDING", "POST_REQUESTED");
         assertThat(view.body().path("terminal").asBoolean()).isFalse();
 
+        awaitPosted(id);
         publish(EventEnvelope.of("LedgerPosted", id.toString(), Map.of("sagaId", id, "postingId", UUID.randomUUID())));
         await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
             var done = httpGet("/transfers/" + id).body();

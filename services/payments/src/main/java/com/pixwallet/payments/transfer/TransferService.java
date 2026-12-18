@@ -29,7 +29,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 /**
  * Starts transfer, deposit and charge-payment sagas. Idempotency begin/abandon run outside the business transaction;
- * the transfer row, its first ledger command and the stored response commit in one transaction.
+ * the transfer row, its first command (fraud check or ledger post) and the stored response commit in one transaction.
  */
 @Service
 public class TransferService {
@@ -116,6 +116,13 @@ public class TransferService {
                 "sagaId", sagaId, "debitAccountId", debit, "creditAccountId", credit, "amountCents", amountCents));
     }
 
+    public static EventEnvelope fraudCheckRequested(UUID sagaId, String kind, UUID payer, UUID payee,
+                                                    long amountCents, Instant requestedAt) {
+        return EventEnvelope.of("FraudCheckRequested", sagaId.toString(), Map.of(
+                "sagaId", sagaId, "kind", kind, "payerAccountId", payer, "payeeAccountId", payee,
+                "amountCents", amountCents, "requestedAt", requestedAt.toString()));
+    }
+
     public static EventEnvelope cancelRequested(UUID sagaId) {
         return EventEnvelope.of("LedgerCancelRequested", sagaId.toString(), Map.of("sagaId", sagaId));
     }
@@ -183,8 +190,11 @@ public class TransferService {
         UUID id = UUID.randomUUID();
         Instant now = clock.instant();
         LocalDate window = nightLimited ? NightWindow.of(now, nightLimitZone).orElse(null) : null;
+        // deposits and refunds move money the platform already vouches for; transfers and charge payments are scored first
+        boolean fraudChecked = "TRANSFER".equals(kind) || "CHARGE_PAYMENT".equals(kind);
+        TransferStatus initial = fraudChecked ? TransferStatus.FRAUD_PENDING : TransferStatus.POST_REQUESTED;
         var acceptedBody = mapper.createObjectNode()
-                .put("transferId", id.toString()).put("status", TransferStatus.POST_REQUESTED.name());
+                .put("transferId", id.toString()).put("status", initial.name());
         if (chargeId != null) acceptedBody.put("chargeId", chargeId.toString());
         StoredResponse accepted = new StoredResponse(202, acceptedBody);
         MDC.put("saga_id", id.toString());
@@ -199,9 +209,14 @@ public class TransferService {
                     s.setRollbackOnly();
                     return refused;
                 }
-                transfers.insert(id, kind, payer, payee, amount, chargeId, window, now, retryAfter);
+                transfers.insert(id, kind, payer, payee, amount, chargeId, window, now, initial, retryAfter);
                 // key = debit account: all commands touching one payer stay ordered on one partition
-                outbox.enqueue(KafkaConfig.LEDGER_COMMANDS, payer.toString(), postRequested(id, payer, payee, amount));
+                if (fraudChecked) {
+                    outbox.enqueue(KafkaConfig.FRAUD_COMMANDS, payer.toString(),
+                            fraudCheckRequested(id, kind, payer, payee, amount, now));
+                } else {
+                    outbox.enqueue(KafkaConfig.LEDGER_COMMANDS, payer.toString(), postRequested(id, payer, payee, amount));
+                }
                 idempotency.complete(key, accepted);
                 return accepted;
             });

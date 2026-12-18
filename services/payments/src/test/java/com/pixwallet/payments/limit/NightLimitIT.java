@@ -79,7 +79,7 @@ class NightLimitIT extends AbstractPaymentsIT {
         assertThat(reserved(payer)).isEqualTo(98_000);
         assertThat(jdbc.sql("SELECT count(*) FROM transfers WHERE payer_account_id = ?").param(payer)
                 .query(Long.class).single()).isEqualTo(14);
-        assertThat(jdbc.sql("SELECT count(DISTINCT envelope->'payload'->>'sagaId') FROM outbox WHERE envelope->'payload'->>'debitAccountId' = ?")
+        assertThat(jdbc.sql("SELECT count(DISTINCT envelope->'payload'->>'sagaId') FROM outbox WHERE envelope->>'type' = 'FraudCheckRequested' AND envelope->'payload'->>'payerAccountId' = ?")
                 .param(payer.toString()).query(Long.class).single()).isEqualTo(14);
     }
 
@@ -138,6 +138,7 @@ class NightLimitIT extends AbstractPaymentsIT {
         assertThat(transfer(payer, pix, 90_000).status()).isEqualTo(422);
 
         var rejected = EventEnvelope.of("LedgerRejected", id.toString(), Map.of("sagaId", id, "reason", "INSUFFICIENT_FUNDS"));
+        awaitPosted(id);
         publish(rejected);
         await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(jdbc.sql(
                 "SELECT status FROM transfers WHERE id = ?").param(id).query(String.class).single())
@@ -159,6 +160,7 @@ class NightLimitIT extends AbstractPaymentsIT {
         var res = transfer(payer, payeeKey(), 40_000);
         UUID id = UUID.fromString(res.body().path("transferId").asString());
 
+        awaitPosted(id);
         publish(EventEnvelope.of("LedgerPosted", id.toString(), Map.of("sagaId", id, "postingId", UUID.randomUUID())));
         await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(jdbc.sql(
                 "SELECT status FROM transfers WHERE id = ?").param(id).query(String.class).single())

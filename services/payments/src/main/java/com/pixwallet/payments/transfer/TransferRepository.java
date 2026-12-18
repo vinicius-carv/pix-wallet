@@ -22,8 +22,8 @@ public class TransferRepository {
         /** Computed here so clients never decide which status is final. */
         public boolean terminal() {
             return switch (status) {
-                case COMPLETED, REJECTED_FUNDS, FAILED -> true;
-                case POST_REQUESTED, CANCEL_REQUESTED -> false;
+                case COMPLETED, REJECTED_FUNDS, REJECTED_FRAUD, FAILED -> true;
+                case FRAUD_PENDING, POST_REQUESTED, CANCEL_REQUESTED -> false;
             };
         }
     }
@@ -49,18 +49,19 @@ public class TransferRepository {
     }
 
     /**
-     * New saga in POST_REQUESTED, attempt 1; the first timeout check is due after {@code retryAfter}.
+     * New saga in {@code status} (FRAUD_PENDING or POST_REQUESTED), attempt 1; the first timeout check is due after
+     * {@code retryAfter}.
      * {@code limitWindow} is the night window reserved for it, or null when none was reserved.
      */
     public void insert(UUID id, String kind, UUID payer, UUID payee, long amountCents, UUID chargeId,
-                       LocalDate limitWindow, Instant createdAt, Duration retryAfter) {
+                       LocalDate limitWindow, Instant createdAt, TransferStatus status, Duration retryAfter) {
         // created_at is the saga's business time (injected clock); next_attempt_at stays on DB time like lockDue
         jdbc.sql("""
                 INSERT INTO transfers(id, kind, payer_account_id, payee_account_id, amount_cents, charge_id,
                                       limit_window, created_at, status, attempts, next_attempt_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'POST_REQUESTED', 1, now() + make_interval(secs => ?))""")
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, now() + make_interval(secs => ?))""")
                 .params(id, kind, payer, payee, amountCents, chargeId, limitWindow,
-                        createdAt.atOffset(ZoneOffset.UTC), secs(retryAfter)).update();
+                        createdAt.atOffset(ZoneOffset.UTC), status.name(), secs(retryAfter)).update();
     }
 
     /**
@@ -95,10 +96,25 @@ public class TransferRepository {
                 .params(to.name(), reason, id).query(TransferRepository::map).optional();
     }
 
+    /** FraudApproved: FRAUD_PENDING -> POST_REQUESTED with a fresh ledger attempt budget. Empty on a late or duplicate reply. */
+    public Optional<Transfer> approveFraud(UUID id, Duration retryAfter) {
+        return jdbc.sql("UPDATE transfers SET status = 'POST_REQUESTED', attempts = 1, "
+                        + "next_attempt_at = now() + make_interval(secs => ?), updated_at = now(), version = version + 1 "
+                        + "WHERE id = ? AND status = 'FRAUD_PENDING' RETURNING " + COLUMNS)
+                .params(secs(retryAfter), id).query(TransferRepository::map).optional();
+    }
+
+    /** FRAUD_PENDING -> terminal (REJECTED_FRAUD or FAILED). Empty when the saga already left FRAUD_PENDING. */
+    public Optional<Transfer> finishFraud(UUID id, TransferStatus to, String reason) {
+        return jdbc.sql("UPDATE transfers SET status = ?, failure_reason = ?, updated_at = now(), version = version + 1 "
+                        + "WHERE id = ? AND status = 'FRAUD_PENDING' RETURNING " + COLUMNS)
+                .params(to.name(), reason, id).query(TransferRepository::map).optional();
+    }
+
     /** Due non-terminal sagas, row-locked; concurrent schedulers skip each other's rows. Needs a transaction. */
     public List<Transfer> lockDue(int limit) {
         return jdbc.sql("SELECT " + COLUMNS + " FROM transfers "
-                        + "WHERE status IN ('POST_REQUESTED', 'CANCEL_REQUESTED') AND next_attempt_at < now() "
+                        + "WHERE status IN ('FRAUD_PENDING', 'POST_REQUESTED', 'CANCEL_REQUESTED') AND next_attempt_at < now() "
                         + "ORDER BY next_attempt_at LIMIT ? FOR UPDATE SKIP LOCKED")
                 .param(limit).query(TransferRepository::map).list();
     }

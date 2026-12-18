@@ -4,6 +4,7 @@ import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
 import java.nio.charset.StandardCharsets;
 import com.pixwallet.messaging.EventEnvelope;
+import com.pixwallet.payments.saga.FraudStub;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -20,11 +21,13 @@ import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.web.client.RestClient;
@@ -35,7 +38,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /** Singleton containers: started once per JVM, reaped by Ryuk; one Spring context shared by all ITs. */
-@SpringBootTest(classes = {PaymentsApplication.class, TestClockConfig.class}, properties = "spring.config.name=payments,application", webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(classes = {PaymentsApplication.class, TestClockConfig.class, FraudStub.class}, properties = "spring.config.name=payments,application", webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 public abstract class AbstractPaymentsIT {
 
     protected static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:17");
@@ -75,9 +78,23 @@ public abstract class AbstractPaymentsIT {
     @Autowired
     protected MutableClock clock;
 
+    @Autowired
+    protected JdbcClient itJdbc;
+
     @BeforeEach
     void resetClock() {
         clock.set(DAYTIME);
+    }
+
+    @AfterEach
+    void resetFraudStub() {
+        FraudStub.reset();
+    }
+
+    /** Ledger replies are ignored while a saga is FRAUD_PENDING: wait until the saga asked the ledger. */
+    protected void awaitPosted(UUID sagaId) {
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(15)).until(() -> !"FRAUD_PENDING".equals(
+                itJdbc.sql("SELECT status FROM transfers WHERE id = ?").param(sagaId).query(String.class).single()));
     }
 
     /** Makes accounts report {@code accountId} as an existing PERSON account. */

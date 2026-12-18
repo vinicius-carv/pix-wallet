@@ -89,12 +89,16 @@ public class ChargeRepository {
      * are skipped (the payment wins or, if it loses, the next pass expires them); the outer status guard
      * re-checks after the lock.
      */
-    public List<UUID> expireDue(Instant now, int limit) {
+    public record Expired(UUID id, UUID merchantAccountId, long amountCents) {}
+
+    public List<Expired> expireDue(Instant now, int limit) {
         return jdbc.sql("WITH due AS (SELECT id FROM charges WHERE status = 'PENDING' AND expires_at <= ? "
                         + "ORDER BY expires_at LIMIT ? FOR UPDATE SKIP LOCKED) "
                         + "UPDATE charges c SET status = 'EXPIRED', version = c.version + 1 FROM due "
-                        + "WHERE c.id = due.id AND c.status = 'PENDING' RETURNING c.id")
-                .params(ts(now), limit).query(UUID.class).list();
+                        + "WHERE c.id = due.id AND c.status = 'PENDING' RETURNING c.id, c.merchant_account_id, c.amount_cents")
+                .params(ts(now), limit)
+                .query((rs, i) -> new Expired(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class), rs.getLong(3)))
+                .list();
     }
 
     /** Row-locks the charge until the transaction ends; refunds of one charge are serialized here. */

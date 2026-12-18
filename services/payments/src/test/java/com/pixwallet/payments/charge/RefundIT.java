@@ -37,6 +37,7 @@ class RefundIT extends AbstractPaymentsIT {
                 "brCode", created.body().path("brCode").asString()));
         assertThat(paid.status()).isEqualTo(202);
         UUID transferId = UUID.fromString(paid.body().path("transferId").asString());
+        awaitPosted(transferId);
         publish(EventEnvelope.of("LedgerPosted", transferId.toString(),
                 Map.of("sagaId", transferId, "postingId", UUID.randomUUID())));
         await().atMost(Duration.ofSeconds(15)).until(() -> charge(chargeId).path("status").asString().equals("PAID"));

@@ -19,6 +19,8 @@ public class KafkaConfig {
     public static final String LEDGER_COMMANDS = "ledger.commands";
     public static final String LEDGER_EVENTS = "ledger.events";
     public static final String PAYMENTS_EVENTS = "payments.events";
+    public static final String FRAUD_COMMANDS = "fraud.commands";
+    public static final String FRAUD_EVENTS = "fraud.events";
 
     @Bean
     NewTopic ledgerCommands() {
@@ -40,6 +42,22 @@ public class KafkaConfig {
     @Bean
     NewTopic ledgerEventsDlt() {
         return TopicBuilder.name(LEDGER_EVENTS + ".DLT").partitions(6).replicas(1).build();
+    }
+
+    // Same declarations as the fraud service's, so whichever starts first creates them.
+    @Bean
+    NewTopic fraudCommands() {
+        return TopicBuilder.name(FRAUD_COMMANDS).partitions(6).replicas(1).build();
+    }
+
+    @Bean
+    NewTopic fraudEvents() {
+        return TopicBuilder.name(FRAUD_EVENTS).partitions(6).replicas(1).build();
+    }
+
+    @Bean
+    NewTopic fraudEventsDlt() {
+        return TopicBuilder.name(FRAUD_EVENTS + ".DLT").partitions(6).replicas(1).build();
     }
 
     @Bean
