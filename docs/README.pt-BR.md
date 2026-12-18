@@ -9,7 +9,7 @@ Uma carteira digital no estilo PIX: contas, chaves PIX (CPF, e-mail, telefone, a
 transferência por chave. A fatia 2 acrescenta contas de lojista (CNPJ), cobranças por QR Code, pagamento por "copia e cola", estornos parciais, limite noturno e uma interface web. A fatia 3 acrescenta análise antifraude, notificações e webhooks para lojistas. O foco é o caminho do dinheiro: cada falha entre "o cliente mandou pagar" e
 "o razão registrou os lançamentos" tem um mecanismo explícito e um teste automatizado.
 
-Escopo honesto: infraestrutura AWS existe só como código e não está implantada (chega na fatia 6).
+Escopo honesto: infraestrutura AWS ainda não implantada; Terraform/EKS previstos para a etapa 6.
 Ainda não há autenticação (fatia 5) nem tracing/métricas (fatia 4). O BR Code segue o
 layout público EMV, mas é simulado e não está registrado em nenhum PSP; nenhum dinheiro real é movido.
 Tudo roda localmente com Docker Compose.

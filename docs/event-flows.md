@@ -178,7 +178,8 @@ sequenceDiagram
     participant K as Kafka
     participant L as ledger
     C->>P: POST /transfers
-    P-->>C: 202 POST_REQUESTED
+    P-->>C: 202 FRAUD_PENDING
+    Note over P,K: fraud check first (FraudCheckRequested, FraudApproved), then FRAUD_PENDING to POST_REQUESTED
     P->>K: LedgerPostRequested
     K->>L: LedgerPostRequested
     Note over L: balance - amount < 0 and account not cash-in:<br/>postings row REJECTED (INSUFFICIENT_FUNDS), no entries
@@ -247,8 +248,9 @@ sequenceDiagram
     participant L as ledger
     C->>P: POST /charge-payments {payerAccountId, brCode} (Idempotency-Key)
     Note over P: parse BR Code (CRC, TLV), compare amount with the stored charge
-    Note over P: one DB tx: night-limit reserve, charges PENDING to PAYING (not expired),<br/>transfers CHARGE_PAYMENT, outbox LedgerPostRequested, idempotency COMPLETED
-    P-->>C: 202 {transferId, POST_REQUESTED, chargeId}
+    Note over P: one DB tx: night-limit reserve, charges PENDING to PAYING (not expired),<br/>transfers CHARGE_PAYMENT (FRAUD_PENDING), outbox FraudCheckRequested, idempotency COMPLETED
+    P-->>C: 202 {transferId, FRAUD_PENDING, chargeId}
+    Note over P,K: fraud check first (FraudCheckRequested, FraudApproved), then FRAUD_PENDING to POST_REQUESTED
     P->>K: LedgerPostRequested (payer to merchant)
     K->>L: LedgerPostRequested
     L->>K: LedgerPosted
@@ -269,7 +271,8 @@ sequenceDiagram
     participant L as ledger
     C->>P: POST /charge-payments
     Note over P: reserve limit, charge PENDING to PAYING, saga row
-    P-->>C: 202 POST_REQUESTED
+    P-->>C: 202 FRAUD_PENDING
+    Note over P,K: fraud check first (FraudCheckRequested, FraudApproved), then FRAUD_PENDING to POST_REQUESTED
     P->>K: LedgerPostRequested
     K->>L: LedgerPostRequested
     Note over L: balance too low: postings REJECTED, no entries

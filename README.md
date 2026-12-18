@@ -50,7 +50,7 @@ the AWS deployment (slice 6).
 
 ### Honest scope
 
-- **AWS infrastructure: code only, not deployed — arrives in slice 6.** Nothing in this repository
+- **AWS infrastructure: not deployed; Terraform/EKS planned for slice 6.** Nothing in this repository
   runs on AWS today; everything runs locally with Docker Compose.
 - No authentication yet (arrives in slice 5). Services are bound to `127.0.0.1` by compose, and the
   web app lets you pick any account.
@@ -288,7 +288,8 @@ status then goes `FRAUD_PENDING` to `REJECTED_FRAUD` and the payer only sees `FR
 are not output from a recorded run, so the IDs are placeholders and the shapes come from the integration tests.
 
 ```bash
-# Ana (with enough balance) pays Bia R$ 6.000,00: refused by the fraud rules
+# Ana pays Bia R$ 6.000,00: refused by the fraud rules before the ledger is asked (at night, 20:00-06:00 São Paulo,
+# a person payer gets 422 NIGHT_LIMIT_EXCEEDED first)
 curl -s -X POST localhost:8082/transfers -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: big-1' \
   -d "{\"payerAccountId\":\"$ANA\",\"pixKey\":\"bia@example.com\",\"amountCents\":600000}"

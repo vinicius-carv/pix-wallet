@@ -186,7 +186,7 @@ pending row and the saga completes with one debit.
 id order) and sets `sent_at` after the broker acknowledges ([ADR 0002](adr/0002-transactional-outbox-polling-relay.md)).
 Delivery is at-least-once; duplicates are absorbed downstream (entry 8).
 
-**Signals.** `outbox` row with `sent_at IS NULL` while the process is down; `transfers.status = POST_REQUESTED`;
+**Signals.** `outbox` row with `sent_at IS NULL` while the process is down; `transfers.status = FRAUD_PENDING` (the unsent row is the `FraudCheckRequested` command);
 `outbox relay batch failed, will retry` warning (full stack on the first failure, then a short line at most every
 30 s) when Kafka is unreachable.
 
@@ -224,7 +224,10 @@ on the payments side `SagaIT#duplicateLedgerEventIgnored`; `OutboxInboxIT#inboxR
 **Scenario.** The broker is frozen while a transfer is in flight.
 
 **What happens.** The POST still returns `202` (it needs only Postgres). The status stays non-terminal
-(`POST_REQUESTED`) during the outage; after the broker returns the saga settles `COMPLETED` with one debit.
+(`FRAUD_PENDING`, `POST_REQUESTED` or `CANCEL_REQUESTED`) during the outage. After the broker returns there are two
+valid outcomes, because the fraud step fails closed: the fraud verdict arrives in time and the saga settles
+`COMPLETED` with one debit, or the fraud attempts run out first and it ends `FAILED` with zero debits. Which one
+happens depends on timing; both preserve the money invariant (see [Known limits](#known-limits)).
 
 **Mechanism.** The outbox decouples the API from Kafka; the relay retries until the broker acknowledges.
 The producer uses `enable.idempotence=true` and `acks=all`. If the outage outlasts `saga.retry-after`,
@@ -236,8 +239,8 @@ by the post/cancel protocol below.
 sees nothing; `GET /transfers/{id}` non-terminal.
 
 **Reproduce.** `./gradlew :tests:system:test --tests '*MoneyPathSystemTest.kafkaDown30s'` (pauses the Kafka
-container before the POST, asserts the status is non-terminal after 30 s, unpauses, expects `COMPLETED`
-within 60 s). Manually: `docker compose --profile core pause kafka`, send a transfer, wait, `unpause kafka`.
+container before the POST, asserts the status is `FRAUD_PENDING`, `POST_REQUESTED` or `CANCEL_REQUESTED` after 30 s, unpauses, then within
+60 s expects a terminal status: `COMPLETED` with exactly one debit, or otherwise zero debits and an unchanged balance). Manually: `docker compose --profile core pause kafka`, send a transfer, wait, `unpause kafka`.
 
 **Tests.** `MoneyPathSystemTest#kafkaDown30s`.
 
