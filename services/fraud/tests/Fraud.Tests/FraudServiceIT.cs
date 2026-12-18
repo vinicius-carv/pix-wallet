@@ -147,16 +147,27 @@ public class FraudServiceIT(FraudFixture fx) : IClassFixture<FraudFixture>
     [Fact]
     public async Task PoisonMessageGoesToDltAndOthersFlow()
     {
-        var payer = Guid.NewGuid();
-        var k1 = "poison-" + Guid.NewGuid(); var k2 = "poison-" + Guid.NewGuid();
-        await Send("fraud.commands", k1, "not json");
-        await Send("fraud.commands", k2, Envelope("FraudCheckRequested", Guid.NewGuid(), new { kind = "TRANSFER", payerAccountId = payer }));
+        var payer = Guid.NewGuid(); var key = payer.ToString();
+        string Bad(object? kind, object at) => Envelope("FraudCheckRequested", Guid.NewGuid(), new
+        {
+            sagaId = Guid.NewGuid(), kind, payerAccountId = payer, payeeAccountId = Guid.NewGuid(), amountCents = 100, requestedAt = at,
+        });
+        // all sent with the payer key: one partition, poison strictly before the valid message
+        var poison = new[]
+        {
+            "not json",
+            Envelope("FraudCheckRequested", Guid.NewGuid(), new { kind = "TRANSFER", payerAccountId = payer }),
+            Bad("TRANSFER", 1e30),
+            Bad("TRANSFER", "0001-01-01T00:00:00Z"),
+            Bad("TRANS\u0000FER", DateTime.UtcNow.ToString("O")),
+        };
+        foreach (var m in poison) await Send("fraud.commands", key, m);
         var saga = Guid.NewGuid();
-        await Send("fraud.commands", payer.ToString(), Check(saga, payer, 10_000));
+        await Send("fraud.commands", key, Check(saga, payer, 10_000));
 
         Assert.Equal("FraudApproved", Root(Read("fraud.events", ForSaga(saga), 1).Single()).GetProperty("type").GetString());
-        var dlt = Read("fraud.commands.DLT", r => r.Message.Key == k1 || r.Message.Key == k2, 2);
-        Assert.Equal("not json", dlt.Single(r => r.Message.Key == k1).Message.Value);
+        var dlt = Read("fraud.commands.DLT", r => r.Message.Key == key, poison.Length);
+        Assert.Equal(poison, dlt.Select(r => r.Message.Value).ToArray());
         Assert.All(dlt, r => Assert.NotNull(r.Message.Headers.FirstOrDefault(h => h.Key == "dlt-reason")));
     }
 }

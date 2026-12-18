@@ -35,9 +35,9 @@ public static class Envelope
             if (!Guid.TryParse(Str(p, "payerAccountId"), out var payer)) return (null, "invalid payerAccountId");
             if (!Guid.TryParse(Str(p, "payeeAccountId"), out var payee)) return (null, "invalid payeeAccountId");
             var kind = Str(p, "kind");
-            if (string.IsNullOrWhiteSpace(kind)) return (null, "invalid kind");
+            if (string.IsNullOrWhiteSpace(kind) || kind.Length > 64 || kind.Any(char.IsControl)) return (null, "invalid kind");
             if (!p.TryGetProperty("amountCents", out var a) || !a.TryGetInt64(out var amount) || amount <= 0) return (null, "invalid amountCents");
-            if (!TryInstant(p, "requestedAt", out var at)) return (null, "invalid requestedAt");
+            if (!TryInstant(p, "requestedAt", out var at) || at < MinInstant || at > MaxInstant) return (null, "invalid requestedAt");
             return (new CheckRequest(saga, kind, payer, payee, amount, at), null);
         }
         catch (JsonException e)
@@ -45,6 +45,9 @@ public static class Envelope
             return (null, "malformed json: " + e.Message);
         }
     }
+
+    private static readonly DateTimeOffset MinInstant = new(2000, 1, 1, 0, 0, 0, TimeSpan.Zero);
+    private static readonly DateTimeOffset MaxInstant = new(2100, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
     private static string? Str(JsonElement e, string name) =>
         e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
@@ -54,11 +57,12 @@ public static class Envelope
     {
         at = default;
         if (!e.TryGetProperty(name, out var v)) return false;
-        if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var secs))
+        if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var secs) && Math.Abs(secs) < 1e11)
         {
             at = DateTimeOffset.UnixEpoch.AddSeconds(secs);
             return true;
         }
+        if (v.ValueKind == JsonValueKind.Number) return false;
         return v.ValueKind == JsonValueKind.String &&
                DateTimeOffset.TryParse(v.GetString(), CultureInfo.InvariantCulture,
                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out at);

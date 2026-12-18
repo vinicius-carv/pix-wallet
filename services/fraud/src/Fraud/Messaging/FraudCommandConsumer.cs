@@ -32,20 +32,37 @@ public class FraudCommandConsumer(IConfiguration cfg, DecisionStore store, IProd
                 catch (ConsumeException e) { log.LogWarning("consume error: {reason}", e.Error.Reason); continue; }
                 if (r?.Message is null) continue;
 
-                // Transient DB/Kafka failures retry the same message; only invalid input goes to the DLT.
-                while (!ct.IsCancellationRequested)
+                try { await HandleAsync(r, ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+                catch (Exception e) when (IsDataError(e))
                 {
-                    try { await HandleAsync(r, ct); consumer.Commit(r); break; }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
-                    catch (Exception e)
-                    {
-                        log.LogWarning(e, "transient failure at {tpo}, retrying in 1s", r.TopicPartitionOffset);
-                        await Task.Delay(1000, CancellationToken.None);
-                    }
+                    await SendToDltAsync(r, "data error: " + e.GetType().Name, ct);
                 }
+                catch (Exception e)
+                {
+                    // Transient: rewind to the failed offset and go back to polling, so the consumer stays in the group.
+                    log.LogWarning(e, "transient failure at {tpo}, retrying in 1s", r.TopicPartitionOffset);
+                    await Task.Delay(1000, CancellationToken.None);
+                    consumer.Seek(r.TopicPartitionOffset);
+                    continue;
+                }
+                // The decision is already stored; a failed commit only means safe (idempotent) redelivery.
+                try { consumer.Commit(r); }
+                catch (KafkaException e) { log.LogWarning("commit failed at {tpo}: {reason}", r.TopicPartitionOffset, e.Error.Reason); }
             }
         }
         finally { consumer.Close(); }
+    }
+
+    private static bool IsDataError(Exception e) =>
+        e is ArgumentException or FormatException or OverflowException
+        || e is Npgsql.PostgresException { SqlState: { } st } && (st.StartsWith("22") || st.StartsWith("23"));
+
+    private Task SendToDltAsync(ConsumeResult<string, string> r, string reason, CancellationToken ct)
+    {
+        log.LogWarning("invalid command at {tpo} sent to DLT: {reason}", r.TopicPartitionOffset, reason);
+        var headers = new Headers { { "dlt-reason", System.Text.Encoding.UTF8.GetBytes(reason) } };
+        return producer.ProduceAsync(DltTopic, new Message<string, string> { Key = r.Message.Key, Value = r.Message.Value, Headers = headers }, ct);
     }
 
     private async Task HandleAsync(ConsumeResult<string, string> r, CancellationToken ct)
@@ -53,9 +70,7 @@ public class FraudCommandConsumer(IConfiguration cfg, DecisionStore store, IProd
         var (req, error) = Envelope.ParseCheck(r.Message.Value);
         if (req is null)
         {
-            log.LogWarning("invalid command at {tpo} sent to DLT: {reason}", r.TopicPartitionOffset, error);
-            var headers = new Headers { { "dlt-reason", System.Text.Encoding.UTF8.GetBytes(error!) } };
-            await producer.ProduceAsync(DltTopic, new Message<string, string> { Key = r.Message.Key, Value = r.Message.Value, Headers = headers }, ct);
+            await SendToDltAsync(r, error!, ct);
             return;
         }
         var trace = r.Message.Headers.TryGetLastBytes("traceparent", out var b) ? System.Text.Encoding.UTF8.GetString(b) : null;
