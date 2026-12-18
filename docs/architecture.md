@@ -186,7 +186,8 @@ and its events so the rules are not revealed to someone probing them. Fraud bein
 `FAILED` with `FRAUD_TIMEOUT` after `saga.max-attempts` unanswered checks (fail closed). Deposits and refunds skip
 the check. Because the commands are keyed by payer, a partition is handled serially and the velocity count never
 races with itself. The rules are deliberately simple; this is a portfolio demonstration of the integration,
-not a fraud model.
+not a fraud model. Fraud may record an approval for a saga that payments already failed by `FRAUD_TIMEOUT`; that
+approval later makes the payee count as "known" for `NEW_PAYEE`. This is an accepted limit.
 
 ## Notifications and webhooks
 
@@ -201,6 +202,11 @@ unknown event types are skipped so the service stays forward-compatible). It doe
   `charge.expired`, `refund.completed` and `refund.failed` become delivery rows that a dispatcher moves onto an SQS
   queue and a worker POSTs with retries, backoff up to 1 h and a 24 h give-up window. Details, the signature scheme
   and the failure paths: [ADR 0013](adr/0013-webhook-delivery-sqs.md) and [event-flows.md](event-flows.md).
+
+On first start the notifications consumer group reads `payments.events` from the earliest offset. Events from before
+slice 3 that lack the new fields go to the DLT, and older `TransferCompleted` events create notifications dated at
+consumption time. Acceptable for a demo; there is no released data. Transient errors (database down) are retried
+until recovery rather than dead-lettered.
 
 The URL is validated by the service (the web app sends what was typed), including a check that the host does not
 resolve to an internal address.

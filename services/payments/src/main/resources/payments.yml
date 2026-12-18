@@ -20,6 +20,8 @@ spring:
     producer:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
       value-serializer: org.apache.kafka.common.serialization.StringSerializer
+# relay, saga timeout and charge expiry must not starve each other while the relay blocks on a dead broker
+spring.task.scheduling.pool.size: 3
 idempotency.stale-after: 30s
 accounts.base-url: ${ACCOUNTS_BASE_URL:http://localhost:8081}
 saga:

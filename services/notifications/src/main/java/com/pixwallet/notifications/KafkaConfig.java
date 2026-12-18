@@ -10,7 +10,8 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.listener.CommonErrorHandler;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
-import org.springframework.util.backoff.FixedBackOff;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.util.backoff.ExponentialBackOff;
 import tools.jackson.core.JacksonException;
 
 @Configuration
@@ -32,10 +33,15 @@ public class KafkaConfig {
 
     @Bean
     CommonErrorHandler errorHandler(@Qualifier("outboxKafkaTemplate") KafkaTemplate<String, String> template) {
+        // transient failures (DB down) retry until recovery, never DLT: nothing re-emits these events, and a dropped
+        // one is a lost merchant webhook. ExponentialBackOff has no max elapsed time unless one is set.
+        var backOff = new ExponentialBackOff(1000L, 2.0);
+        backOff.setMaxInterval(30_000L);
         var handler = new DefaultErrorHandler(new DeadLetterPublishingRecoverer(
-                template, (rec, ex) -> new TopicPartition(rec.topic() + ".DLT", rec.partition())), new FixedBackOff(1000L, 3));
-        // poison messages can never succeed: skip the retries
-        handler.addNotRetryableExceptions(IllegalArgumentException.class, JacksonException.class);
+                template, (rec, ex) -> new TopicPartition(rec.topic() + ".DLT", rec.partition())), backOff);
+        // poison messages can never succeed: straight to the DLT
+        handler.addNotRetryableExceptions(IllegalArgumentException.class, JacksonException.class,
+                DataIntegrityViolationException.class);
         return handler;
     }
 }

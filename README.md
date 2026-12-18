@@ -18,7 +18,9 @@ serviços. Os serviços Java são Java 21 + Spring Boot, com PostgreSQL, Kafka e
 - Subir tudo: `docker compose --profile core up --build` (veja a seção "Run it" abaixo); a interface web fica em http://localhost:8080.
 - Testes: `./gradlew build` (precisa de Docker, usa Testcontainers).
 - Escopo honesto: sem autenticação (fatia 5) e sem tracing (fatia 4). O segredo do webhook fica em texto puro no banco
-  de notificações (Secrets Manager na fatia 6). O BR Code é simulado e não está registrado em nenhum PSP; nenhum
+  de notificações (Secrets Manager na fatia 6). Se o serviço de fraude não responde a tempo (ou o Kafka fica fora por mais que o
+  prazo), a transferência termina `FAILED` com `FRAUD_TIMEOUT` e nenhum dinheiro se move. Para atualizar um volume
+  das fatias 1 e 2, use `docker compose --profile core down -v`. O BR Code é simulado e não está registrado em nenhum PSP; nenhum
   dinheiro real é movido.
 - Visão geral em português da arquitetura e dos modos de falha: [docs/README.pt-BR.md](docs/README.pt-BR.md).
 - Documentação detalhada (em inglês): [arquitetura](docs/architecture.md), [fluxos de eventos](docs/event-flows.md),
@@ -222,7 +224,9 @@ and refunds skip the check. See [event-flows.md](docs/event-flows.md).
 This continues on the same stack but with new accounts. **Run it on a fresh stack**
 (`docker compose --profile core down -v`, then `up`) **or change the CPF and CNPJ values**: they are
 unique, so a second run with the same documents answers `409 ACCOUNT_EXISTS` /
-`409 CNPJ_ALREADY_REGISTERED`. The IDs below come from one real run and differ every time. Every
+`409 CNPJ_ALREADY_REGISTERED`.
+Upgrading a data volume from slice 1 or 2 also needs `docker compose --profile core down -v`, because
+`infra/postgres/init.sql` creates the `fraud` and `notifications` databases only on a fresh volume. The IDs below come from one real run and differ every time. Every
 `POST` to payments needs an `Idempotency-Key`; a UUID is the usual choice.
 
 ```bash

@@ -26,7 +26,8 @@ dotnet test services/fraud/Fraud.slnx      # testes do serviço de fraude
 Se o build paralelo falhar por timeout no download do Gradle, construa um serviço por vez
 (`docker compose --profile core build accounts`, depois `ledger`, `payments`, `notifications` e `fraud`). O passo a passo com `curl`
 está no [README](../README.md); o trecho de cobranças e estornos precisa de uma pilha nova
-(`docker compose --profile core down -v`) ou de CPF/CNPJ novos, porque eles são únicos.
+(`docker compose --profile core down -v`) ou de CPF/CNPJ novos, porque eles são únicos. Atualizar um volume das fatias 1 e 2 também exige `down -v`, pois o
+`infra/postgres/init.sql` só cria os bancos `fraud` e `notifications` em volume novo.
 
 ## Arquitetura em resumo
 
@@ -70,6 +71,7 @@ está no [README](../README.md); o trecho de cobranças e estornos precisa de um
   de 15 s), a saga termina `FAILED` com `FRAUD_TIMEOUT`: **falha fechada**, sem débito. Não há cancelamento porque nenhum comando ao razão
   chegou a existir. Uma aprovação tardia não muda nada (atualização condicional em `FRAUD_PENDING`). Depósitos e
   estornos não passam pela análise.
+  Isso vale também com o Kafka parado: uma queda maior que esse prazo termina em `FAILED` / `FRAUD_TIMEOUT` sem débito (teste `kafkaDown30s`); uma queda menor completa com um débito.
 - **Serviço de fraude em .NET 10** ([ADR 0011](adr/0011-dotnet-fraud-service.md)): a especificação dizia .NET 8, cujo
   suporte terminou em 10/11/2026. A pontuação é aditiva e rejeita com 100 pontos ou mais: valor acima de R$ 5.000,00
   (100) ou acima de R$ 2.000,00 (40); 5 ou mais decisões do pagador no último minuto (100), 3 ou mais (40); favorecido novo com valor
@@ -85,9 +87,8 @@ está no [README](../README.md); o trecho de cobranças e estornos precisa de um
 - **ElasticMQ no lugar do LocalStack** ([ADR 0014](adr/0014-elasticmq-instead-of-localstack.md)): o LocalStack passou a
   exigir um token de conta. O código usa o cliente SQS padrão da AWS; para a AWS real basta não definir `aws.sqs.endpoint`.
 - **Limites conhecidos**: o segredo do webhook fica em texto puro no banco (Secrets Manager na fatia 6); um DNS rebinding
-  entre a verificação e a conexão não é detectado; o resultado de `MoneyPathSystemTest#kafkaDown30s` depende do tempo
-  (termina `COMPLETED` com um débito ou `FAILED` sem débito, e as duas respostas preservam o dinheiro); sem
-  autenticação (fatia 5) e sem tracing (fatia 4).
+  entre a verificação e a conexão não é detectado; uma aprovação tardia da fraude para uma saga já falha por `FRAUD_TIMEOUT` passa a contar o
+  recebedor como "conhecido" (`NEW_PAYEE`); sem autenticação (fatia 5) e sem tracing (fatia 4).
 
 Casos do catálogo: 10 (serviço de fraude fora do ar) `FraudStepIT#fraudTimeoutFailsAndReleasesLimit` e
 `FraudAndWebhookSystemTest#fraudDownFailsSagaThenRecovers`; 13 (webhook responde 500 e depois 200)

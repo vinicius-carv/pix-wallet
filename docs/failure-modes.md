@@ -223,24 +223,27 @@ on the payments side `SagaIT#duplicateLedgerEventIgnored`; `OutboxInboxIT#inboxR
 
 **Scenario.** The broker is frozen while a transfer is in flight.
 
-**What happens.** The POST still returns `202` (it needs only Postgres). The status stays non-terminal
-(`FRAUD_PENDING`, `POST_REQUESTED` or `CANCEL_REQUESTED`) during the outage. After the broker returns there are two
-valid outcomes, because the fraud step fails closed: the fraud verdict arrives in time and the saga settles
-`COMPLETED` with one debit, or the fraud attempts run out first and it ends `FAILED` with zero debits. Which one
-happens depends on timing; both preserve the money invariant (see [Known limits](#known-limits)).
+**What happens.** The POST still returns `202` (it needs only Postgres). Failing closed on fraud does not need
+Kafka: with the default budget (`saga.retry-after` 5 s x `saga.max-attempts` 3, about 15 s), an outage longer than
+the fraud timeout ends the transfer `FAILED` with `failureReason = FRAUD_TIMEOUT` and no money moved, even while
+the broker is down. A shorter outage lets the fraud verdict arrive and the saga completes with one debit. The
+timeout scheduler runs on its own thread (`spring.task.scheduling.pool.size: 3` in payments), so the outbox
+relay blocking on the dead broker cannot delay it. Money moves exactly once or not at all.
 
 **Mechanism.** The outbox decouples the API from Kafka; the relay retries until the broker acknowledges.
 The producer uses `enable.idempotence=true` and `acks=all`. If the outage outlasts `saga.retry-after`,
 the scheduler enqueues re-emitted posts; they pile up in the outbox and are harmless because of entry 8.
-If the outage were longer than the retry budget the saga could reach `CANCEL_REQUESTED` and be resolved
-by the post/cancel protocol below.
+Once a ledger command is in flight, running out of attempts leads to `CANCEL_REQUESTED`, resolved by the
+post/cancel protocol below.
 
 **Signals.** `outbox` rows unsent and growing; `outbox relay batch failed, will retry` warnings; ledger
-sees nothing; `GET /transfers/{id}` non-terminal.
+sees nothing; `GET /transfers/{id}` ends `FAILED` / `FRAUD_TIMEOUT` after the budget (the harness uses
+`saga.retry-after=1s`, so about 3 s).
 
 **Reproduce.** `./gradlew :tests:system:test --tests '*MoneyPathSystemTest.kafkaDown30s'` (pauses the Kafka
-container before the POST, asserts the status is `FRAUD_PENDING`, `POST_REQUESTED` or `CANCEL_REQUESTED` after 30 s, unpauses, then within
-60 s expects a terminal status: `COMPLETED` with exactly one debit, or otherwise zero debits and an unchanged balance). Manually: `docker compose --profile core pause kafka`, send a transfer, wait, `unpause kafka`.
+container before the POST; after 30 s expects `FAILED` / `FRAUD_TIMEOUT` with zero debits and unchanged balances;
+after unpausing, a new transfer must `COMPLETE` with exactly one debit, proving no outbox event was lost; the
+ledger invariant is checked after every test). Manually: `docker compose --profile core pause kafka`, send a transfer, wait, `unpause kafka`.
 
 **Tests.** `MoneyPathSystemTest#kafkaDown30s`.
 
@@ -354,7 +357,8 @@ message that crashes the worker five times is moved to the DLQ by the queue's re
 
 **Signals.** `GET /merchants/{id}/webhook/deliveries` (status, attempts, last status code, last error, next
 attempt) or the web "Entregas do webhook" list; table `webhook_deliveries`; notifications log `webhook delivery gave up id=...
-attempts=N` (WARN) on `DEAD`; the DLQ message count. To look at the DLQ against the local emulator, point the AWS
+attempts=N` (WARN) on `DEAD`; the DLQ message count (it can include harmless duplicate queue messages from the "busy" branch, so `DEAD` rows in
+`webhook_deliveries` are the authoritative signal). To look at the DLQ against the local emulator, point the AWS
 CLI at it: `aws --endpoint-url http://localhost:9324 sqs list-queues` with any dummy credentials and region
 `us-east-1`.
 
@@ -381,8 +385,10 @@ database is down) is different: it is retried, not dead-lettered, so a temporary
 
 - **fraud** (C#): data errors go to `fraud.commands.DLT` with the original key and value and a `dlt-reason`
   header; transient errors rewind to the failed offset and retry after 1 s.
-- **notifications**: malformed or incomplete payments events go to `payments.events.DLT` after the Spring Kafka
-  error handler's retries, and leave no notification, delivery or inbox rows.
+- **notifications**: only poison events (malformed JSON, incomplete payload, data-integrity violations) go straight to
+  `payments.events.DLT`, leaving no notification, delivery or inbox rows. Transient errors (database down) are
+  retried with exponential backoff capped at 30 s and no overall limit, until the service recovers; nothing re-emits
+  these events, so dropping one would lose a merchant webhook.
 - **payments** and **ledger**: `fraud.events.DLT`, `ledger.events.DLT` and `ledger.commands.DLT`, as in the earlier slices.
 - **webhook queue**: a delivery message the worker cannot process is redelivered and moves to
   `webhook-deliveries-dlq` after 5 receives (redrive policy).
@@ -534,9 +540,8 @@ Stated plainly so nobody has to discover them:
   rejected refund). The BR Code is simulated and not registered with any PSP. The web app has no login.
 - **Single Kafka broker and replication factor 1**, local only.
 - **Slice 3 limits.**
-  - *`kafkaDown30s` is timing-dependent.* With the fraud step, a 30 s broker outage can exhaust the fraud
-    attempts (the transfer ends `FAILED` with no debit) or the verdict can arrive first (`COMPLETED` with one
-    debit). The test accepts both and asserts the money invariant: one debit when `COMPLETED`, none when `FAILED`.
+  - *Late fraud approval.* Fraud may record an approval for a saga that payments already failed by
+    `FRAUD_TIMEOUT`. That approval later makes the payee count as "known" for `NEW_PAYEE`. Accepted.
   - *DNS rebinding.* The webhook target is re-validated against its resolved address at send time, but the HTTP
     client resolves the name again on connect, so a rebind in between is not caught.
   - *Webhook secret in plaintext* in the notifications database; Secrets Manager or KMS envelope encryption in slice 6.

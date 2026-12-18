@@ -193,4 +193,30 @@ class PaymentsEventListenerIT extends AbstractNotificationsIT {
         assertThat(jdbc.sql("SELECT count(*) FROM inbox WHERE event_id = ?").param(bad.eventId())
                 .query(Integer.class).single()).isZero();
     }
+
+    /** A DB outage longer than the old 3 x 1s retry budget must delay the event, not drop it to the DLT. */
+    @Test
+    void transientDbOutageRetriesUntilRecoveryWithoutDlt() throws Exception {
+        UUID charge = UUID.randomUUID(), merchant = UUID.randomUUID();
+        configureWebhook(merchant);
+        jdbc.sql("ALTER TABLE notifications RENAME TO notifications_off").update();
+        var ev = event("ChargeExpired", charge.toString(), Map.of("chargeId", charge, "merchantAccountId", merchant,
+                "amountCents", 700));
+        try {
+            publish(ev);
+            Thread.sleep(8_000);
+            assertThat(notificationCount(merchant, "notifications_off")).isZero();
+        } finally {
+            jdbc.sql("ALTER TABLE notifications_off RENAME TO notifications").update();
+        }
+
+        Awaitility.await().atMost(Duration.ofSeconds(60)).until(() -> notificationCount(merchant) == 1);
+        assertThat(deliveries(merchant)).hasSize(1);
+        assertThat(read("payments.events.DLT", r -> r.value().contains(ev.eventId().toString()), 0)).isEmpty();
+    }
+
+    private int notificationCount(UUID account, String table) {
+        return jdbc.sql("SELECT count(*) FROM " + table + " WHERE account_id = ?").param(account)
+                .query(Integer.class).single();
+    }
 }

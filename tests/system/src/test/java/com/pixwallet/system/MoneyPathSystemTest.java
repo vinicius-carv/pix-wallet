@@ -122,7 +122,11 @@ class MoneyPathSystemTest {
         assertThat(balance(ana)).isEqualTo(7_500);
     }
 
-    /** Test 9: the broker is frozen for 30s from before the transfer is accepted; it must settle once it is back. */
+    /**
+     * Test 9: the broker is frozen for 30s from before the transfer is accepted. That outlasts the fraud
+     * timeout (retry-after x max-attempts), so the transfer fails closed with no money moved; once the broker
+     * is back the pipeline works and a new transfer completes with one debit.
+     */
     @Test
     void kafkaDown30s() throws InterruptedException {
         String ana = account("Ana Souza");
@@ -136,18 +140,24 @@ class MoneyPathSystemTest {
         try {
             id = accepted(transfer(ana, key, 2_500, newKey()));
             Thread.sleep(30_000);
-            assertThat(status(id)).isIn("FRAUD_PENDING", "POST_REQUESTED", "CANCEL_REQUESTED");
+            // the timeout scheduler keeps ticking while the relay blocks on the dead broker
+            assertThat(status(id)).isEqualTo("FAILED");
+            assertThat(payments().get("/transfers/" + id).body().path("failureReason").asString())
+                    .isEqualTo("FRAUD_TIMEOUT");
+            assertThat(debits(ana)).isZero();
+            assertThat(balance(ana)).isEqualTo(10_000);
+            assertThat(balance(bia)).isZero();
         } finally {
             SystemHarness.unpauseKafka();
         }
 
-        // the fraud step fails closed: a 30s outage may exhaust its attempts (FAILED, no money moved) or the
-        // verdict may arrive first (COMPLETED); either way money moves exactly once or not at all
-        await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(200))
-                .until(() -> TERMINAL.contains(status(id)));
-        boolean done = status(id).equals("COMPLETED");
-        assertThat(debits(ana)).isEqualTo(done ? 1 : 0);
-        assertThat(balance(ana)).isEqualTo(done ? 7_500 : 10_000);
+        // nothing was lost in the outbox: the pipeline settles a new transfer exactly once
+        String next = accepted(transfer(ana, key, 2_500, newKey()));
+        awaitStatus(next, "COMPLETED", 60);
+        assertThat(debits(ana)).isEqualTo(1);
+        assertThat(balance(ana)).isEqualTo(7_500);
+        assertThat(balance(bia)).isEqualTo(2_500);
+        assertThat(status(id)).isEqualTo("FAILED");
     }
 
     /**
