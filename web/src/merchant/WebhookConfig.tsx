@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { deleteWebhook, getWebhook, putWebhook } from '../api'
+import { ApiError, deleteWebhook, getWebhook, putWebhook } from '../api'
 import { errorText } from '../messages'
 
 export function WebhookConfig({ merchantAccountId, onChanged }: { merchantAccountId: string; onChanged?: () => void }) {
@@ -11,7 +11,8 @@ export function WebhookConfig({ merchantAccountId, onChanged }: { merchantAccoun
   useEffect(() => {
     let stopped = false
     setSecret(null)
-    getWebhook(merchantAccountId).then((w) => { if (!stopped) setUrl(w.url) }).catch(() => { if (!stopped) setUrl('') })
+    setError(null)
+    getWebhook(merchantAccountId).then((w) => { if (!stopped) setUrl(w.url) }).catch((err) => { if (!stopped && !(err instanceof ApiError && err.status === 404)) setError(err) }) // 404 = not configured
     return () => { stopped = true }
   }, [merchantAccountId])
 
@@ -19,6 +20,7 @@ export function WebhookConfig({ merchantAccountId, onChanged }: { merchantAccoun
     e.preventDefault()
     setError(null)
     setSecret(null)
+    setCopied(null)
     try {
       const saved = await putWebhook(merchantAccountId, url)
       setUrl(saved.url)

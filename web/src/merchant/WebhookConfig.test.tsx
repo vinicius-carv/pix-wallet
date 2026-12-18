@@ -35,4 +35,10 @@ describe('WebhookConfig', () => {
     expect(await screen.findByDisplayValue('https://x.test/h')).toBeInTheDocument()
     expect(screen.queryByText('whsec_abc')).toBeNull()
   })
+
+  it('shows the error, not an empty configuration, when loading fails with 503', async () => {
+    mockFetch(() => json(503, { code: 'ACCOUNTS_UNAVAILABLE', message: 'Accounts unavailable' }))
+    render(<WebhookConfig merchantAccountId="m" />)
+    expect(await screen.findByText('Accounts unavailable')).toBeInTheDocument()
+  })
 })
