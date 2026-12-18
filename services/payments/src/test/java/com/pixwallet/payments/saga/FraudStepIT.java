@@ -63,6 +63,13 @@ class FraudStepIT extends AbstractPaymentsIT {
                 .param(payer).query(Long.class).single();
     }
 
+    /** Instant, race-free count of commands payments enqueued for a saga (outbox rows are never deleted). */
+    long enqueued(String type, UUID saga) {
+        return itJdbc.sql("SELECT count(*) FROM outbox WHERE envelope->>'type' = ? "
+                        + "AND envelope->'payload'->>'sagaId' = ?")
+                .param(type).param(saga.toString()).query(Long.class).single();
+    }
+
     void fraudApproved(UUID saga, UUID payer) throws Exception {
         var env = EventEnvelope.of("FraudApproved", saga.toString(), Map.of("sagaId", saga, "score", 0));
         kafka.send("fraud.events", payer.toString(), TEST_JSON.writeValueAsString(env)).get();
@@ -75,8 +82,9 @@ class FraudStepIT extends AbstractPaymentsIT {
         var res = transfer(payer, 500);
         UUID id = id(res);
         assertThat(res.body().path("status").asString()).isEqualTo("FRAUD_PENDING");
-        assertThat(read("fraud.commands", ofType("FraudCheckRequested", id), 1)).hasSize(1);
-        assertThat(read("ledger.commands", ofType("LedgerPostRequested", id), 0)).isEmpty();
+        // checked on the outbox and approved at once: the silenced saga times out a few seconds after creation
+        assertThat(enqueued("FraudCheckRequested", id)).isGreaterThanOrEqualTo(1);
+        assertThat(enqueued("LedgerPostRequested", id)).isZero();
 
         fraudApproved(id, payer);
 
@@ -110,7 +118,7 @@ class FraudStepIT extends AbstractPaymentsIT {
         var view = httpGet("/transfers/" + id).body();
         assertThat(view.path("failureReason").asString()).isEqualTo("FRAUD_SUSPECTED");
         assertThat(view.path("terminal").asBoolean()).isTrue();
-        assertThat(read("ledger.commands", ofType("LedgerPostRequested", id), 0)).isEmpty();
+        assertThat(enqueued("LedgerPostRequested", id)).isZero();
         var failed = read("payments.events", ofType("TransferFailed", id), 1);
         assertThat(failed).hasSize(1);
         var p = json(failed.get(0)).path("payload");
@@ -161,7 +169,7 @@ class FraudStepIT extends AbstractPaymentsIT {
         assertThat(httpGet("/transfers/" + id).body().path("failureReason").asString()).isEqualTo("FRAUD_TIMEOUT");
         assertThat(read("fraud.commands", ofType("FraudCheckRequested", id), 3)).hasSize(3);
         assertThat(reserved(payer)).isZero();
-        assertThat(read("ledger.commands", ofType("LedgerPostRequested", id), 0)).isEmpty();
+        assertThat(enqueued("LedgerPostRequested", id)).isZero();
         var failed = read("payments.events", ofType("TransferFailed", id), 1);
         assertThat(failed).hasSize(1);
         assertThat(json(failed.get(0)).path("payload").path("reason").asString()).isEqualTo("FRAUD_TIMEOUT");
@@ -178,7 +186,7 @@ class FraudStepIT extends AbstractPaymentsIT {
 
         Thread.sleep(3000);
         assertThat(status(id)).isEqualTo("FAILED");
-        assertThat(read("ledger.commands", ofType("LedgerPostRequested", id), 0)).isEmpty();
+        assertThat(enqueued("LedgerPostRequested", id)).isZero();
     }
 
     @Test
@@ -203,7 +211,9 @@ class FraudStepIT extends AbstractPaymentsIT {
         UUID refundId = id(refund);
         assertThat(refund.body().path("status").asString()).isEqualTo("POST_REQUESTED");
 
-        assertThat(FraudStub.seen()).doesNotContain(depositId, refundId).contains(payId);
+        assertThat(enqueued("FraudCheckRequested", depositId)).isZero();
+        assertThat(enqueued("FraudCheckRequested", refundId)).isZero();
+        assertThat(enqueued("FraudCheckRequested", payId)).isGreaterThanOrEqualTo(1);
     }
 
     @Test

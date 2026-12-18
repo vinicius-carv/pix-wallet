@@ -15,8 +15,9 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * Re-drives sagas whose fraud or ledger reply is overdue. Re-emitting is safe because the ledger answers a repeated
- * saga with its existing outcome. Payments never fails a saga here: after max attempts it asks the ledger
- * to cancel, and only the ledger's LedgerCancelled reply fails it (a late post wins over a timeout).
+ * saga with its existing outcome. A saga with a ledger command in flight is never failed here: after max attempts
+ * it asks the ledger to cancel, and only the ledger's LedgerCancelled reply fails it (a late post wins over a
+ * timeout). A FRAUD_PENDING saga has no ledger command, so after max attempts it is failed here (FRAUD_TIMEOUT).
  */
 @Component
 public class SagaTimeoutScheduler {
