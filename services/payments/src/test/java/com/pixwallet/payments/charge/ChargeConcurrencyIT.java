@@ -81,7 +81,7 @@ class ChargeConcurrencyIT extends AbstractPaymentsIT {
 
             var r = race(
                     () -> charges.markPaying(id, UUID.randomUUID(), UUID.randomUUID(), t.minusMillis(1)),
-                    () -> charges.expireDue(t, 100).contains(id));
+                    () -> charges.expireDue(t, 100).stream().anyMatch(e -> e.id().equals(id)));
             assertThat(r.getKey() ^ r.getValue()).as("round " + round + " " + r).isTrue();
             assertThat(status(id)).isEqualTo(r.getKey() ? "PAYING" : "EXPIRED");
         }

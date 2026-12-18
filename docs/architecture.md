@@ -1,8 +1,10 @@
-# Architecture (slice 2)
+# Architecture (slice 3)
 
 Slice 1 implemented the core money path: accounts and PIX keys, deposits, transfers by PIX key, and
-a double-entry ledger. Slice 2 adds merchant accounts, QR charges, refunds, the night limit and a web UI.
-Fraud check, webhooks, auth and observability are
+a double-entry ledger. Slice 2 added merchant accounts, QR charges, refunds, the night limit and a web UI.
+Slice 3 adds a fraud check before the ledger (a separate .NET service), a notifications service (in-app
+notifications and signed merchant webhooks delivered through SQS) and the matching web screens.
+Auth and observability are
 later slices (see the [design spec](superpowers/specs/2026-12-17-pix-wallet-design.md)).
 
 ## Context
@@ -27,30 +29,47 @@ flowchart TB
         accounts[accounts :8081<br/>Spring Boot]
         payments[payments :8082<br/>Spring Boot]
         ledger[ledger :8083<br/>Spring Boot]
-        pg[(PostgreSQL 17<br/>DBs: accounts, payments, ledger)]
+        fraud[fraud<br/>.NET 10 worker]
+        notifications[notifications :8084<br/>Spring Boot]
+        pg[(PostgreSQL 17<br/>DBs: accounts, payments, ledger,<br/>fraud, notifications)]
         kafka[[Kafka 3.9, KRaft]]
         redis[(Redis 7)]
+        sqs[[ElasticMQ :9324<br/>SQS-compatible]]
     end
+    merchant([Merchant endpoint])
     client --> web
     web --> accounts
     web --> payments
     web --> ledger
+    web --> notifications
     client --> accounts
     client --> payments
     client --> ledger
+    client --> notifications
     payments -- "GET /pix-keys/{value} (sync)" --> accounts
     payments -- "ledger.commands (async)" --> kafka
     kafka -- "ledger.commands" --> ledger
     ledger -- "ledger.events (async)" --> kafka
     kafka -- "ledger.events" --> payments
-    payments -- "payments.events (no consumer yet)" --> kafka
+    payments -- "fraud.commands (async)" --> kafka
+    kafka -- "fraud.commands" --> fraud
+    fraud -- "fraud.events (async)" --> kafka
+    kafka -- "fraud.events" --> payments
+    payments -- "payments.events" --> kafka
+    kafka -- "payments.events" --> notifications
+    notifications -- "GET /accounts/{id} (sync)" --> accounts
+    notifications -- "webhook-deliveries (work queue + DLQ)" --> sqs
+    sqs --> notifications
+    notifications -- "signed POST" --> merchant
     accounts --- pg
     payments --- pg
     ledger --- pg
+    fraud --- pg
+    notifications --- pg
     payments --- redis
 ```
 
-The three databases live on one Postgres instance in compose only for convenience
+The databases live on one Postgres instance in compose only for convenience
 (`infra/postgres/init.sql` creates them). Each service has its own database and credentials in
 configuration; no service reads another's tables.
 
@@ -61,9 +80,12 @@ configuration; no service reads another's tables.
 | accounts | `accounts` (PERSON or MERCHANT), `pix_keys` | `POST /accounts`, `GET /accounts`, `GET /accounts/{id}`, `POST /accounts/{id}/pix-keys`, `GET /accounts/{id}/pix-keys`, `GET /pix-keys/{value}` | nobody |
 | payments | `transfers` (the saga state, kinds TRANSFER, DEPOSIT, CHARGE_PAYMENT, REFUND), `charges`, `night_limit_usage`, `idempotency_keys`, `outbox`, `inbox` | `POST /transfers`, `POST /deposits`, `GET /transfers`, `GET /transfers/{id}`, `POST /charges`, `GET /charges`, `GET /charges/{id}`, `GET /charges/{id}/qr.png`, `POST /charge-payments`, `POST /charges/{id}/refunds` | accounts (sync HTTP), Kafka, Redis |
 | ledger | `balances`, `postings`, `entries`, `outbox`, `inbox` | `GET /accounts/{id}/balance`, `GET /accounts/{id}/entries` | Kafka |
+| fraud | `decisions` (one per saga), `outbox` | health endpoint only; works through Kafka | Kafka |
+| notifications | `notifications`, `webhook_endpoints`, `webhook_deliveries`, `inbox` | `GET /accounts/{id}/notifications`, `PUT`/`GET`/`DELETE /merchants/{id}/webhook`, `GET /merchants/{id}/webhook/deliveries` | accounts (sync HTTP, to check that a webhook owner is a merchant), Kafka, SQS, merchant endpoints (outbound HTTP) |
 
 Money lives only in the ledger. Payments never touches a balance; it asks the ledger to post and
-reacts to the answer. Accounts does not use Kafka or the outbox.
+reacts to the answer. Accounts does not use Kafka or the outbox. Fraud and notifications never touch money:
+fraud answers yes or no, and notifications only reads events and tells people about them.
 
 ## Sync versus async
 
@@ -96,7 +118,8 @@ reacts to the answer. Accounts does not use Kafka or the outbox.
   CPFs and PIX keys are masked to their last 2 characters.
 - **Security**: none yet. Services bind to `127.0.0.1` in compose and the web app lets you choose any account. Authentication arrives in slice 5.
 - **Time**: payments takes decisions (night window, charge expiry) from an injected `java.time.Clock`, never from the database clock, so tests can move time.
-- **Packaging**: one Dockerfile per service (multi-stage, JDK 21 build, JRE 21 runtime, non-root user).
+- **Packaging**: one Dockerfile per service (multi-stage, JDK 21 build, JRE 21 runtime, non-root user; the fraud
+  service builds on the .NET 10 SDK and runs on the ASP.NET 10 runtime image).
 
 ## Why these technologies
 
@@ -108,6 +131,9 @@ reacts to the answer. Accounts does not use Kafka or the outbox.
 | Transactional outbox with a polling relay | No lost events without a CDC dependency ([ADR 0002](adr/0002-transactional-outbox-polling-relay.md)) |
 | Redis | Read-through cache for completed idempotent responses only; the database stays the authority ([ADR 0006](adr/0006-idempotency-keys.md)) |
 | Spring Boot 4 / Java 21 | Familiar, and Testcontainers-based integration testing is straightforward |
+| .NET 10 (LTS) for fraud | A real second runtime behind a Kafka boundary. The spec said .NET 8, whose support ended on 2026-11-10 ([ADR 0011](adr/0011-dotnet-fraud-service.md)) |
+| SQS for webhook delivery | A work queue with redrive to a DLQ, while the database keeps the schedule and history ([ADR 0013](adr/0013-webhook-delivery-sqs.md)) |
+| ElasticMQ locally | LocalStack images need an account token since 2026.03; code uses the plain AWS SDK v2 `SqsClient`, and unsetting `aws.sqs.endpoint` points it at real AWS ([ADR 0014](adr/0014-elasticmq-instead-of-localstack.md)) |
 | Gradle multi-project | One repository, shared `libs/messaging`, one `./gradlew build` |
 
 ## Charge state machine
@@ -138,6 +164,57 @@ if that payment fails). The status change and the `ChargeExpired` outbox row com
 `expires_at` and the next job pass the charge is still `PENDING` but the payment guard already refuses it
 (`expires_at > now`), so there is no window in which an expired charge can be paid. Time comes from the
 injected `Clock`.
+
+## Fraud check
+
+Transfers and charge payments are checked before any ledger command exists
+([ADR 0012](adr/0012-fraud-before-ledger.md)). Payments creates the saga in `FRAUD_PENDING` and emits
+`FraudCheckRequested` on `fraud.commands` (keyed by the payer); the fraud service ([ADR 0011](adr/0011-dotnet-fraud-service.md))
+stores one decision per saga and answers `FraudApproved` or `FraudRejected` on `fraud.events`. Scoring is additive
+and rejects at 100 points or more (thresholds in `appsettings.json`, section `Fraud`):
+
+| Rule | Condition | Points | Reason |
+|---|---|---|---|
+| Amount | above `MaxAmountCents` (500000, R$ 5.000,00) | 100 | `AMOUNT_ABOVE_LIMIT` |
+| | else above `HighAmountCents` (200000) | 40 | `HIGH_AMOUNT` |
+| Velocity | this payer's decisions in the 60 s before the request, at least `VelocityMaxPerMinute` (5) | 100 | `VELOCITY` |
+| | else at least `VelocityWarnPerMinute` (3) | 40 | `VELOCITY_WARN` |
+| New payee | no earlier approved decision to this payee and amount above `HighAmountCents` | 30 | `NEW_PAYEE` |
+
+The payer sees only `FRAUD_SUSPECTED` (status `REJECTED_FRAUD`); rule names and scores stay in the fraud service
+and its events so the rules are not revealed to someone probing them. Fraud being unreachable ends the saga
+`FAILED` with `FRAUD_TIMEOUT` after `saga.max-attempts` unanswered checks (fail closed). Deposits and refunds skip
+the check. Because the commands are keyed by payer, a partition is handled serially and the velocity count never
+races with itself. The rules are deliberately simple; this is a portfolio demonstration of the integration,
+not a fraud model. Fraud may record an approval for a saga that payments already failed by `FRAUD_TIMEOUT`; that
+approval later makes the payee count as "known" for `NEW_PAYEE`. This is an accepted limit.
+
+## Notifications and webhooks
+
+The notifications service consumes `payments.events` (inbox dedupe in the same transaction as its inserts;
+unknown event types are skipped so the service stays forward-compatible). It does two things:
+
+- **In-app notifications** (`GET /accounts/{id}/notifications`): `TRANSFER_SENT`, `TRANSFER_RECEIVED`,
+  `DEPOSIT_RECEIVED`, `CHARGE_PAID`, `CHARGE_RECEIVED`, `CHARGE_EXPIRED`, `REFUND_SENT`, `REFUND_RECEIVED`,
+  `TRANSFER_FAILED`, each with amount and, for failures, the reason.
+- **Merchant webhooks**: a merchant account registers one URL (`PUT /merchants/{id}/webhook`). The response
+  carries a fresh secret that is shown once; later reads show only the URL. Events `charge.paid`,
+  `charge.expired`, `refund.completed` and `refund.failed` become delivery rows that a dispatcher moves onto an SQS
+  queue and a worker POSTs with retries, backoff up to 1 h and a 24 h give-up window. Details, the signature scheme
+  and the failure paths: [ADR 0013](adr/0013-webhook-delivery-sqs.md) and [event-flows.md](event-flows.md).
+
+On first start the notifications consumer group reads `payments.events` from the earliest offset. Events from before
+slice 3 that lack the new fields go to the DLT, and older `TransferCompleted` events create notifications dated at
+consumption time. Acceptable for a demo; there is no released data. Transient errors (database down) are retried
+until recovery rather than dead-lettered.
+
+The URL is validated by the service (the web app sends what was typed), including a check that the host does not
+resolve to an internal address.
+
+**Honest limits.** The webhook secret is stored in plaintext in the notifications database (slice 6 moves it to
+Secrets Manager or KMS envelope encryption). The check against internal addresses is repeated at send time, but
+the HTTP client resolves the host again when it connects, so a DNS rebind between the check and the connect is not
+caught. Nothing is authenticated until slice 5, so anyone who can reach port 8084 can register a webhook for any merchant.
 
 ## Night limit
 
@@ -190,6 +267,9 @@ services/payments   transfer/ (API, TransferService, TransferRepository, Account
                     limit/ (NightWindow, NightLimitRepository),
                     idempotency/, saga/ (LedgerEventListener, SagaSideEffects, SagaTimeoutScheduler, KafkaConfig)
 services/ledger     posting/ (PostingService, InvariantChecker), messaging/ (LedgerCommandListener), api/
-web                 src/wallet, src/merchant, api.ts, messages.ts (React app, nginx image)
-tests/system        SystemHarness, MoneyPathSystemTest, ChargeSystemTest
+services/fraud     (C#) Scoring/RiskScorer, Messaging/ (FraudCommandConsumer, DecisionStore, OutboxRelay), Schema.sql
+services/notifications  inapp/ (PaymentsEventListener, NotificationController), webhook/ (DeliveryDispatcher, DeliveryWorker,
+                    WebhookSigner, WebhookUrlValidator, WebhookEndpointService, SqsConfig)
+web                 src/wallet (incl. Notifications), src/merchant (incl. WebhookConfig, WebhookDeliveries), api.ts, messages.ts (React app, nginx image)
+tests/system        SystemHarness, MoneyPathSystemTest, ChargeSystemTest, FraudAndWebhookSystemTest
 ```

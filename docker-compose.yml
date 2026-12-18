@@ -91,6 +91,42 @@ services:
       accounts: { condition: service_healthy }
     healthcheck: *app-health
 
+  fraud:
+    build: { context: services/fraud }
+    profiles: [core]
+    # the consumer crashes at startup when the broker is unreachable
+    restart: on-failure
+    environment:
+      ConnectionStrings__Fraud: Host=postgres;Database=fraud;Username=pix;Password=pix
+      Kafka__BootstrapServers: kafka:19092
+    depends_on:
+      postgres: { condition: service_healthy }
+      kafka: { condition: service_healthy }
+
+  elasticmq:
+    image: softwaremill/elasticmq-native:1.6.16
+    profiles: [core]
+    ports: ["127.0.0.1:9324:9324"]
+
+  notifications:
+    build: { context: ., dockerfile: services/notifications/Dockerfile }
+    profiles: [core]
+    ports: ["127.0.0.1:8084:8080"]
+    # queues are created at startup: retry if ElasticMQ is not accepting connections yet
+    restart: on-failure
+    environment:
+      NOTIFICATIONS_DB_URL: jdbc:postgresql://postgres:5432/notifications
+      KAFKA_BOOTSTRAP: kafka:19092
+      ACCOUNTS_BASE_URL: http://accounts:8080
+      AWS_SQS_ENDPOINT: http://elasticmq:9324
+      WEBHOOKS_ALLOW_PRIVATE_TARGETS: "true"
+    depends_on:
+      postgres: { condition: service_healthy }
+      kafka: { condition: service_healthy }
+      elasticmq: { condition: service_started }
+      accounts: { condition: service_healthy }
+    healthcheck: *app-health
+
   web:
     build: { context: ., dockerfile: web/Dockerfile }
     profiles: [core]
@@ -99,3 +135,4 @@ services:
       accounts: { condition: service_healthy }
       payments: { condition: service_healthy }
       ledger: { condition: service_healthy }
+      notifications: { condition: service_healthy }

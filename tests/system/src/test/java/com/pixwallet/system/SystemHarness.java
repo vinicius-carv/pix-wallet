@@ -2,11 +2,13 @@ package com.pixwallet.system;
 
 import com.pixwallet.accounts.AccountsApplication;
 import com.pixwallet.ledger.LedgerApplication;
+import com.pixwallet.notifications.NotificationsApplication;
 import com.pixwallet.payments.PaymentsApplication;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.EnumMap;
@@ -18,30 +20,48 @@ import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.Network;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
+import org.testcontainers.images.builder.ImageFromDockerfile;
 import org.testcontainers.utility.MountableFile;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * The whole slice in one JVM: one Postgres (databases accounts, payments, ledger), one Kafka, one Redis,
- * and the three Spring Boot apps on random ports. Containers are JVM singletons reaped by Ryuk.
+ * The whole slice in one JVM: one Postgres (databases accounts, payments, ledger, fraud, notifications), one Kafka, one Redis,
+ * one ElasticMQ, the C# fraud service in a container, and the four Spring Boot apps on random ports. Containers are JVM singletons reaped by Ryuk.
  */
 public final class SystemHarness {
 
-    public enum Service { ACCOUNTS, PAYMENTS, LEDGER }
+    public enum Service { ACCOUNTS, PAYMENTS, LEDGER, NOTIFICATIONS }
 
     public record Http(int status, JsonNode body) {}
 
     public static final JsonMapper JSON = JsonMapper.builder().build();
 
+    /** Lets the fraud container reach Postgres and Kafka by name; the Spring apps use the mapped host ports. */
+    static final Network NET = Network.newNetwork();
     static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:17")
+            .withNetwork(NET).withNetworkAliases("postgres")
             .withUsername("pix").withPassword("pix")
             .withCopyFileToContainer(MountableFile.forHostPath("../../infra/postgres/init.sql"),
                     "/docker-entrypoint-initdb.d/init.sql");
-    static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:3.9.1");
+    static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:3.9.1")
+            .withNetwork(NET).withNetworkAliases("kafka").withListener("kafka:19092");
     static final GenericContainer<?> REDIS = new GenericContainer<>("redis:7").withExposedPorts(6379);
+    static final GenericContainer<?> ELASTICMQ =
+            new GenericContainer<>("softwaremill/elasticmq-native:1.6.16").withExposedPorts(9324);
+    // fixed name and no delete-on-exit: reruns reuse the image layers (the first build is slow)
+    static final GenericContainer<?> FRAUD = new GenericContainer<>(
+            new ImageFromDockerfile("pix-fraud-it", false).withFileFromPath(".", Path.of("../../services/fraud")))
+            .withNetwork(NET)
+            .withEnv("ConnectionStrings__Fraud", "Host=postgres;Port=5432;Database=fraud;Username=pix;Password=pix")
+            .withEnv("Kafka__BootstrapServers", "kafka:19092")
+            .withEnv("Fraud__MaxAmountCents", "5000000")
+            // raised so slice 1's 100 concurrent transfers stay valid
+            .withEnv("Fraud__VelocityMaxPerMinute", "100000")
+            .withEnv("Fraud__VelocityWarnPerMinute", "100000");
 
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     private static final Map<Service, ConfigurableApplicationContext> RUNNING = new EnumMap<>(Service.class);
@@ -50,9 +70,12 @@ public final class SystemHarness {
         POSTGRES.start();
         KAFKA.start();
         REDIS.start();
+        ELASTICMQ.start();
+        FRAUD.start();
         start(Service.ACCOUNTS);
         start(Service.LEDGER);
         start(Service.PAYMENTS);
+        start(Service.NOTIFICATIONS);
     }
 
     private SystemHarness() {}
@@ -85,6 +108,13 @@ public final class SystemHarness {
                 // slice 1 tests reserve before the ledger answers: keep the night limit out of their way at any hour
                 props.add("night-limit.cents=10000000000");
                 yield PaymentsApplication.class;
+            }
+            case NOTIFICATIONS -> {
+                props.add("accounts.base-url=" + baseUrl(Service.ACCOUNTS));
+                props.add("aws.sqs.endpoint=http://" + ELASTICMQ.getHost() + ":" + ELASTICMQ.getMappedPort(9324));
+                props.add("webhooks.allow-private-targets=true"); // the stub receiver is on localhost
+                props.add("webhooks.backoff-base=200ms");
+                yield NotificationsApplication.class;
             }
         };
         props.addAll(List.of(extraProps));
@@ -119,11 +149,26 @@ public final class SystemHarness {
         }
     }
 
+    /** Stops the fraud container: the saga gets no verdict. */
+    public static void stopFraud() {
+        DockerClientFactory.instance().client().stopContainerCmd(FRAUD.getContainerId()).exec();
+    }
+
+    /** Idempotent: a no-op when the container is running. */
+    public static void startFraud() {
+        var docker = DockerClientFactory.instance().client();
+        if (!Boolean.TRUE.equals(docker.inspectContainerCmd(FRAUD.getContainerId()).exec().getState().getRunning())) {
+            docker.startContainerCmd(FRAUD.getContainerId()).exec();
+        }
+    }
+
     public static Client accounts() { return new Client(Service.ACCOUNTS); }
 
     public static Client payments() { return new Client(Service.PAYMENTS); }
 
     public static Client ledger() { return new Client(Service.LEDGER); }
+
+    public static Client notifications() { return new Client(Service.NOTIFICATIONS); }
 
     // ---- charge helpers ----
 
@@ -179,6 +224,11 @@ public final class SystemHarness {
 
         public Http get(String path) {
             return send(HttpRequest.newBuilder(uri(path)).GET());
+        }
+
+        public Http put(String path, Object body) {
+            return send(HttpRequest.newBuilder(uri(path)).header("Content-Type", "application/json")
+                    .PUT(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(body))));
         }
 
         public Http post(String path, Object body) {

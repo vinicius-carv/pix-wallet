@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { getBalance } from '../api'
 import { formatBRL } from '../money'
 import { DepositForm } from './DepositForm'
+import { Notifications } from './Notifications'
 import { PayCodeForm } from './PayCodeForm'
 import { PixKeys } from './PixKeys'
 import { Statement } from './Statement'
@@ -21,6 +22,7 @@ export function Wallet({ accountId }: { accountId: string }) {
       <TransferForm payerAccountId={accountId} onTerminal={refresh} />
       <PayCodeForm payerAccountId={accountId} onTerminal={refresh} />
       <Statement accountId={accountId} refresh={tick} />
+      <Notifications accountId={accountId} />
     </div>
   )
 }

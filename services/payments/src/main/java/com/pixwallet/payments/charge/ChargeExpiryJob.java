@@ -52,10 +52,11 @@ public class ChargeExpiryJob {
     /** One batch: status changes and their ChargeExpired events commit together. Returns the expired ids. */
     public List<UUID> runOnce() {
         List<UUID> expired = tx.execute(s -> {
-            List<UUID> ids = charges.expireDue(clock.instant(), BATCH);
-            ids.forEach(id -> outbox.enqueue(KafkaConfig.PAYMENTS_EVENTS, id.toString(),
-                    EventEnvelope.of("ChargeExpired", id.toString(), Map.of("chargeId", id))));
-            return ids;
+            var due = charges.expireDue(clock.instant(), BATCH);
+            due.forEach(c -> outbox.enqueue(KafkaConfig.PAYMENTS_EVENTS, c.id().toString(), EventEnvelope.of(
+                    "ChargeExpired", c.id().toString(), Map.of("chargeId", c.id(),
+                            "merchantAccountId", c.merchantAccountId(), "amountCents", c.amountCents()))));
+            return due.stream().map(ChargeRepository.Expired::id).toList();
         });
         if (!expired.isEmpty()) log.info("charges expired count={}", expired.size());
         return expired;

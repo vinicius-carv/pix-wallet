@@ -1,14 +1,15 @@
-# Failure modes (slice 2)
+# Failure modes (slice 3)
 
-Each entry follows the failure catalogue in the design spec (section 8.8, numbered 1-15). Slices 1 and 2
-implement entries 1 to 9, 11, 12 and 15, plus the ledger-down cancel protocol. The others
-depend on features from later slices and are listed at the end.
+Each entry follows the failure catalogue in the design spec (section 8.8, numbered 1-15). Slices 1 to 3
+implement entries 1 to 15, plus the ledger-down cancel protocol. Slice 3 added 10 (fraud down), 13 (webhook
+endpoint failing) and 14 (poison message), and an "Edge cases" list of smaller guarantees.
 
 Conventions: "signals" are log fields (structured JSON, `saga_id` / `transfer_id` in MDC) and
 database state. There are no metrics or traces yet (slice 4). To read logs when running compose:
 `docker compose --profile core logs -f payments ledger`. System tests run with
 `./gradlew :tests:system:test --tests 'com.pixwallet.system.MoneyPathSystemTest.<method>'`; module
-tests with `./gradlew :services:<svc>:test --tests '<Class>.<method>'`. All need Docker.
+tests with `./gradlew :services:<svc>:test --tests '<Class>.<method>'`; the fraud service (C#) with
+`dotnet test services/fraud/Fraud.slnx --filter "FullyQualifiedName~<Method>"`. All but the scorer unit tests need Docker.
 
 | # | Scenario | Test |
 |---|---|---|
@@ -21,8 +22,11 @@ tests with `./gradlew :services:<svc>:test --tests '<Class>.<method>'`. All need
 | 7 | Crash after DB commit, before Kafka publish | `MoneyPathSystemTest#crashBeforePublish` |
 | 8 | Ledger receives the same command twice | `LedgerCommandListenerIT#duplicateEventIdProcessedOnce` |
 | 9 | Kafka down for 30 s mid-saga | `MoneyPathSystemTest#kafkaDown30s` |
+| 10 | Fraud service down: timeout, retries, FAILED with limit released | `FraudStepIT#fraudTimeoutFailsAndReleasesLimit`, `FraudAndWebhookSystemTest#fraudDownFailsSagaThenRecovers` |
 | 11 | Night limit under concurrent transfers | `NightLimitIT#concurrentTransfersNeverExceedLimit` |
 | 12 | Concurrent partial refunds | `RefundIT#concurrentRefundsNeverExceedPaid` |
+| 13 | Webhook endpoint returns 500 then 200 | `WebhookDeliveryIT#failsThenSucceedsWithSameDeliveryId` |
+| 14 | Poison message lands in a DLT or DLQ, others keep flowing | `FraudServiceIT.PoisonMessageGoesToDltAndOthersFlow` |
 | 15 | Ledger invariants after every test | `PostingServiceIT#invariantsHold`, `MoneyPathSystemTest#ledgerStaysBalanced` |
 | - | Ledger down: cancel protocol | `MoneyPathSystemTest#ledgerDownSettlesExactlyOnce` |
 
@@ -182,7 +186,7 @@ pending row and the saga completes with one debit.
 id order) and sets `sent_at` after the broker acknowledges ([ADR 0002](adr/0002-transactional-outbox-polling-relay.md)).
 Delivery is at-least-once; duplicates are absorbed downstream (entry 8).
 
-**Signals.** `outbox` row with `sent_at IS NULL` while the process is down; `transfers.status = POST_REQUESTED`;
+**Signals.** `outbox` row with `sent_at IS NULL` while the process is down; `transfers.status = FRAUD_PENDING` (the unsent row is the `FraudCheckRequested` command);
 `outbox relay batch failed, will retry` warning (full stack on the first failure, then a short line at most every
 30 s) when Kafka is unreachable.
 
@@ -219,23 +223,68 @@ on the payments side `SagaIT#duplicateLedgerEventIgnored`; `OutboxInboxIT#inboxR
 
 **Scenario.** The broker is frozen while a transfer is in flight.
 
-**What happens.** The POST still returns `202` (it needs only Postgres). The status stays non-terminal
-(`POST_REQUESTED`) during the outage; after the broker returns the saga settles `COMPLETED` with one debit.
+**What happens.** The POST still returns `202` (it needs only Postgres). Failing closed on fraud does not need
+Kafka: with the default budget (`saga.retry-after` 5 s x `saga.max-attempts` 3, about 15 s), an outage longer than
+the fraud timeout ends the transfer `FAILED` with `failureReason = FRAUD_TIMEOUT` and no money moved, even while
+the broker is down. A shorter outage lets the fraud verdict arrive and the saga completes with one debit. The
+timeout scheduler runs on its own thread (`spring.task.scheduling.pool.size: 3` in payments), so the outbox
+relay blocking on the dead broker cannot delay it. Money moves exactly once or not at all.
 
 **Mechanism.** The outbox decouples the API from Kafka; the relay retries until the broker acknowledges.
 The producer uses `enable.idempotence=true` and `acks=all`. If the outage outlasts `saga.retry-after`,
 the scheduler enqueues re-emitted posts; they pile up in the outbox and are harmless because of entry 8.
-If the outage were longer than the retry budget the saga could reach `CANCEL_REQUESTED` and be resolved
-by the post/cancel protocol below.
+Once a ledger command is in flight, running out of attempts leads to `CANCEL_REQUESTED`, resolved by the
+post/cancel protocol below.
 
 **Signals.** `outbox` rows unsent and growing; `outbox relay batch failed, will retry` warnings; ledger
-sees nothing; `GET /transfers/{id}` non-terminal.
+sees nothing; `GET /transfers/{id}` ends `FAILED` / `FRAUD_TIMEOUT` after the budget (the harness uses
+`saga.retry-after=1s`, so about 3 s).
 
 **Reproduce.** `./gradlew :tests:system:test --tests '*MoneyPathSystemTest.kafkaDown30s'` (pauses the Kafka
-container before the POST, asserts the status is non-terminal after 30 s, unpauses, expects `COMPLETED`
-within 60 s). Manually: `docker compose --profile core pause kafka`, send a transfer, wait, `unpause kafka`.
+container before the POST; after 30 s expects `FAILED` / `FRAUD_TIMEOUT` with zero debits and unchanged balances;
+after unpausing, a new transfer must `COMPLETE` with exactly one debit, proving no outbox event was lost; the
+ledger invariant is checked after every test). Manually: `docker compose --profile core pause kafka`, send a transfer, wait, `unpause kafka`.
 
 **Tests.** `MoneyPathSystemTest#kafkaDown30s`.
+
+## 10. Fraud service down
+
+**Scenario.** The fraud service is stopped (or slow, or its broker link is cut) while transfers are being
+requested.
+
+**What happens.** The POST still returns `202` (status `FRAUD_PENDING`). Payments re-emits the check every
+`saga.retry-after` (5 s) up to `saga.max-attempts` (3, counting the first emission). If nobody answers, the saga
+ends `FAILED` with `failureReason = FRAUD_TIMEOUT`, about 15 seconds after the request. The failure is
+closed: no ledger command was ever written, the payer is not debited, the night-limit reservation is released and
+a charge returns to `PENDING`. When the fraud service is back, new transfers complete normally. If it comes back
+and answers a check for a saga that already failed, that late `FraudApproved` is ignored (see Edge cases).
+
+**Mechanism.** `SagaTimeoutScheduler` handles `FRAUD_PENDING` sagas whose reply is overdue. It does not use the
+ledger cancel protocol because no ledger command exists, so there is nothing that could have posted
+([ADR 0012](adr/0012-fraud-before-ledger.md)). The end of the saga is one conditional update
+(`WHERE status='FRAUD_PENDING'`) in the same transaction as the side effects and the `TransferFailed` outbox row.
+Fraud answers are idempotent per saga (`decisions.saga_id` is the primary key), so the repeated checks do not
+double count toward velocity.
+
+**Signals.** `transfers.status = FRAUD_PENDING`, then `FAILED` with `FRAUD_TIMEOUT`; payments log
+`fraud reply overdue, check re-emitted attempt=N` (INFO) and `fraud reply overdue after 3 attempts, saga failed`
+(WARN); `night_limit_usage.reserved_cents` back down; a `TransferFailed` event with reason `FRAUD_TIMEOUT` on
+`payments.events` (and an in-app `TRANSFER_FAILED` notification). On the fraud side, `docker compose --profile core
+logs -f fraud`.
+
+**Reproduce.** `./gradlew :tests:system:test --tests '*FraudAndWebhookSystemTest.fraudDownFailsSagaThenRecovers'`
+(stops fraud, sends a transfer, expects `FAILED` / `FRAUD_TIMEOUT` and an unchanged balance, restarts fraud,
+expects the next transfer `COMPLETED`). Manually: `docker compose --profile core stop fraud`, send a transfer,
+wait about 15 s, `docker compose --profile core start fraud`.
+
+**Tests.** `FraudStepIT#fraudTimeoutFailsAndReleasesLimit` (a silent fraud stub: three
+`FraudCheckRequested` commands, `FAILED`, reservation 0, no `LedgerPostRequested`, `TransferFailed` with
+`FRAUD_TIMEOUT`); `FraudAndWebhookSystemTest#fraudDownFailsSagaThenRecovers` (end to end, with recovery);
+`FraudStepIT#fraudRejectionEndsSagaWithoutLedgerCommand`, `FraudStepIT#rejectionReleasesNightLimit`,
+`FraudStepIT#rejectedChargePaymentReturnsChargeToPending` (the rejection path releases the same things);
+`FraudAndWebhookSystemTest#transferAboveFraudLimitIsRejectedAndMovesNoMoney` (rejection end to end);
+fraud side: `FraudServiceIT.DuplicateRequestReEmitsSameDecision`, `FraudServiceIT.VelocityCountsPerPayer`,
+`RiskScorerTests.ExactlyAtThresholdsIsNotAbove`.
 
 ## 11. Night limit under concurrent transfers
 
@@ -288,6 +337,81 @@ if the release guard ever trips (should not).
 **Tests.** `RefundIT#concurrentRefundsNeverExceedPaid`; `RefundIT#partialRefundsAddUp`;
 `RefundIT#rejectedRefundReleasesAmount`; `RefundIT#notPaidNotRefundable`; `ChargeSystemTest#concurrentRefundsEndToEnd`;
 `ChargeSystemTest#refundFailsWhenMerchantSpentMoney`.
+
+## 13. Webhook endpoint returns 500 then 200
+
+**Scenario.** A merchant's endpoint fails an attempt (HTTP 500, a timeout, a refused connection) and works later.
+
+**What happens.** The delivery row stays `PENDING` with `attempts`, `last_status_code` and `last_error` set, and is
+retried after `30 s x 2^(n-1)`, capped at 1 h. The retry carries the same `X-Delivery-Id` and the same body bytes
+(signed again with a fresh timestamp), so the merchant can deduplicate. A 2xx marks it `DELIVERED`. If the next
+attempt would fall after 24 hours from creation, the row becomes `DEAD` and its id is also sent to the DLQ
+`webhook-deliveries-dlq`. One merchant's hanging or failing endpoint does not delay another merchant's delivery.
+
+**Mechanism.** The database owns the schedule (`webhook_deliveries`), SQS carries only delivery ids, and the
+worker does the attempt in one transaction holding the row lock, deleting the SQS message only after the commit
+([ADR 0013](adr/0013-webhook-delivery-sqs.md)). Each attempt is bounded to 5 s in total, including a response
+body that trickles in. A duplicate queue message finds the row delivered or not yet due and does nothing. A
+message that crashes the worker five times is moved to the DLQ by the queue's redrive policy
+(`maxReceiveCount=5`).
+
+**Signals.** `GET /merchants/{id}/webhook/deliveries` (status, attempts, last status code, last error, next
+attempt) or the web "Entregas do webhook" list; table `webhook_deliveries`; notifications log `webhook delivery gave up id=...
+attempts=N` (WARN) on `DEAD`; the DLQ message count (it can include harmless duplicate queue messages from the "busy" branch, so `DEAD` rows in
+`webhook_deliveries` are the authoritative signal). To look at the DLQ against the local emulator, point the AWS
+CLI at it: `aws --endpoint-url http://localhost:9324 sqs list-queues` with any dummy credentials and region
+`us-east-1`.
+
+**Reproduce.** `./gradlew :services:notifications:test --tests '*WebhookDeliveryIT.failsThenSucceedsWithSameDeliveryId'`
+(a stub answers 500 then 200). The compose stack uses the real 30 s base backoff; to see a retry by hand, register a
+webhook that points at a port with nothing listening, trigger a `charge.paid`, and watch the deliveries list. The
+system test `FraudAndWebhookSystemTest#paidChargeSendsSignedWebhook` covers the success path against the whole stack.
+
+**Tests.** `WebhookDeliveryIT#failsThenSucceedsWithSameDeliveryId` (two hits, same delivery id and body, valid
+signature each time, `attempts = 2`); `WebhookDeliveryIT#givesUpAfterWindowAndSendsToDlq` (`DEAD`, id in the DLQ);
+`WebhookDeliveryIT#queueCarriesRedrivePolicyToTheDlq`; `WebhookDeliveryIT#duplicateQueueMessageDoesNotDoublePost`;
+`WebhookDeliveryIT#hangingEndpointDoesNotBlockOthers`; `WebhookDeliveryIT#trickledBodyPastTheRequestTimeoutIsATimeoutFailure`;
+`WebhookDeliveryIT#rowWhoseQueueMessageWasLostIsRequeuedAfterTheLease`;
+`DeliveryRepositoryIT#failureBeyondGiveUpWindowMakesDeliveryDeadUsingDbTime`; `WebhookSignerTest#signsTimestampDotBodyWithHmacSha256`.
+
+## 14. Poison message: a DLT or DLQ takes it, others keep flowing
+
+**Scenario.** A record that can never be processed arrives: not JSON, a missing field, an impossible timestamp,
+a NUL in a string. It sits in front of valid records on the same partition.
+
+**What happens.** The poison record is moved to a dead-letter destination and the offset advances, so the valid
+record behind it is processed. Nothing about the poison record is partially applied. A transient failure (the
+database is down) is different: it is retried, not dead-lettered, so a temporary outage never loses a command.
+
+- **fraud** (C#): data errors go to `fraud.commands.DLT` with the original key and value and a `dlt-reason`
+  header; transient errors rewind to the failed offset and retry after 1 s.
+- **notifications**: only poison events (malformed JSON, incomplete payload, data-integrity violations) go straight to
+  `payments.events.DLT`, leaving no notification, delivery or inbox rows. Transient errors (database down) are
+  retried with exponential backoff capped at 30 s and no overall limit, until the service recovers; nothing re-emits
+  these events, so dropping one would lose a merchant webhook.
+- **payments** and **ledger**: `fraud.events.DLT`, `ledger.events.DLT` and `ledger.commands.DLT`, as in the earlier slices.
+- **webhook queue**: a delivery message the worker cannot process is redelivered and moves to
+  `webhook-deliveries-dlq` after 5 receives (redrive policy).
+
+**Mechanism.** The fraud consumer parses first and separates data errors (bad arguments, format, overflow,
+and Postgres data-exception and constraint-violation states) from everything else. Offsets are committed
+manually and only after the decision is stored; a failed commit only causes an idempotent redelivery. The Java
+consumers use a `DefaultErrorHandler` with a `DeadLetterPublishingRecoverer` that keeps the partition and the
+`.DLT` suffix.
+
+**Signals.** Records on the `.DLT` topics (for example `docker compose --profile core exec kafka
+/opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic fraud.commands.DLT
+--from-beginning --property print.headers=true`); fraud log `invalid command at ... sent to DLT: ...` (WARN).
+Nothing consumes the DLTs or alerts on them yet (slice 4).
+
+**Reproduce.** `dotnet test services/fraud/Fraud.slnx --filter "FullyQualifiedName~PoisonMessageGoesToDltAndOthersFlow"`.
+
+**Tests.** `FraudServiceIT.PoisonMessageGoesToDltAndOthersFlow` (five different poison records sent in front of one
+valid check: the check is approved, exactly the five land in the DLT in order, each with `dlt-reason`);
+`PaymentsEventListenerIT#malformedEnvelopeGoesToDlt`, `PaymentsEventListenerIT#knownEventWithMissingFieldGoesToDltAndLeavesNoRows`;
+`LedgerCommandListenerIT#malformedPayloadGoesToDlt`. The SQS redrive is verified as configuration
+(`WebhookDeliveryIT#queueCarriesRedrivePolicyToTheDlq`); a message actually moving to the DLQ after five failed
+receives is not exercised end to end against ElasticMQ.
 
 ## 15. Ledger invariants after every scenario
 
@@ -360,10 +484,38 @@ and answers `LedgerCancelled`: the saga ends `FAILED` with reason `TIMEOUT` and 
 inspect with `docker compose --profile core exec kafka /opt/kafka/bin/kafka-console-consumer.sh
 --bootstrap-server localhost:9092 --topic ledger.commands.DLT --from-beginning`.
 
-Test: `LedgerCommandListenerIT#malformedPayloadGoesToDlt`. (Poison-message isolation as a full catalogue
-entry, number 14, is planned.)
+Test: `LedgerCommandListenerIT#malformedPayloadGoesToDlt`. Poison-message isolation across services is catalogue
+entry 14 above.
 
-## Known limits (slice 1)
+## Edge cases (slice 3)
+
+Smaller guarantees, each with its test:
+
+- **Late fraud approval after a timeout.** A `FraudApproved` that arrives after the saga was failed with
+  `FRAUD_TIMEOUT` updates zero rows: no ledger command, no money moves. `FraudStepIT#lateApprovalAfterTimeoutIsIgnored`.
+- **Fraud is skipped where it should be.** Deposits and refunds go straight to `POST_REQUESTED` and never emit a
+  fraud command. `FraudStepIT#depositAndRefundSkipFraud`. A transfer waits in `FRAUD_PENDING` and only then posts:
+  `FraudStepIT#transferWaitsForFraudThenPosts`; the command carries the saga facts: `FraudStepIT#fraudCheckCarriesTheSagaFacts`.
+- **Payer sees a generic rejection.** `REJECTED_FRAUD` with `FRAUD_SUSPECTED`; rule names and scores are only on
+  `fraud.events`. `FraudStepIT#fraudRejectionEndsSagaWithoutLedgerCommand`.
+- **Internal or malformed webhook URLs.** With `allow-private-targets=false`, `http://127.0.0.1/x`,
+  `http://169.254.169.254/latest`, `http://localhost:8080/`, `ftp://example.com`, `https://user:pw@example.com`
+  and a 2049-character URL all return `400 INVALID_WEBHOOK_URL` and store nothing.
+  `WebhookEndpointIT#internalOrMalformedUrlsAreRejectedAndNothingIsStored`, `WebhookEndpointIT#urlOf2049CharsIsRejected`,
+  `WebhookUrlValidatorTest#rejectedWhenPrivateTargetsDisallowed`.
+- **A host that resolves to an internal address at send time** fails the attempt with `blocked target` and makes
+  no HTTP call (the URL and its query string are never put in the stored error).
+  `WebhookBlockedTargetIT#targetResolvingToInternalAddressFailsTheAttemptWithoutHttpCall`.
+- **Redelivered payments event.** The same event twice gives one in-app notification per party and one delivery
+  row. `PaymentsEventListenerIT#redeliveredEventIsProcessedOnce`.
+- **Webhook removed after the row was created.** The next attempt marks it `DISCARDED`, makes no request and does
+  not retry. `WebhookDeliveryIT#removedEndpointDiscardsDelivery`, `DeliveryRepositoryIT#discardedIsTerminal`.
+- **Hanging endpoint.** The attempt fails after 5 s and is rescheduled; a second merchant's delivery in the same
+  period is delivered. `WebhookDeliveryIT#hangingEndpointDoesNotBlockOthers`.
+- **Secret handling.** Each `PUT` returns a new secret once; `GET` never shows it.
+  `WebhookEndpointIT#putReturnsFreshSecretEachTimeAndGetNeverShowsIt`.
+
+## Known limits
 
 Stated plainly so nobody has to discover them:
 
@@ -387,11 +539,14 @@ Stated plainly so nobody has to discover them:
   refund saga that ends `FAILED` by timeout is not covered by a dedicated test (it shares the code path of the
   rejected refund). The BR Code is simulated and not registered with any PSP. The web app has no login.
 - **Single Kafka broker and replication factor 1**, local only.
-
-## Planned entries (later slices)
-
-| # | Scenario | Slice |
-|---|---|---|
-| 10 | Fraud service down: timeout, retries, FAILED with limit released | planned - slice 3 |
-| 13 | Webhook endpoint returns 500 then 200 | planned - slice 3 |
-| 14 | Poison message lands in DLQ, others keep flowing | planned - slice 3 |
+- **Slice 3 limits.**
+  - *Late fraud approval.* Fraud may record an approval for a saga that payments already failed by
+    `FRAUD_TIMEOUT`. That approval later makes the payee count as "known" for `NEW_PAYEE`. Accepted.
+  - *DNS rebinding.* The webhook target is re-validated against its resolved address at send time, but the HTTP
+    client resolves the name again on connect, so a rebind in between is not caught.
+  - *Webhook secret in plaintext* in the notifications database; Secrets Manager or KMS envelope encryption in slice 6.
+  - *The webhook row lock is held during the HTTP call* (at most about 7 s), so a very slow, very busy endpoint
+    holds a row, not the queue.
+  - *Fraud rules are simple* and not a fraud model; the velocity count uses each decision's request time.
+  - *No authentication* on notifications or webhook configuration until slice 5, and *no tracing* until slice 4.
+  - *The local queue is ElasticMQ*, not SQS; behaviour on real AWS is untested until slice 6.

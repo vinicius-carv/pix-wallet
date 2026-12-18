@@ -15,6 +15,7 @@ export default defineConfig({
       '/api/accounts': proxy(8081, '/api/accounts'),
       '/api/payments': proxy(8082, '/api/payments'),
       '/api/ledger': proxy(8083, '/api/ledger'),
+      '/api/notifications': proxy(8084, '/api/notifications'),
     },
   },
   test: { environment: 'jsdom', globals: true, setupFiles: ['./src/setup.ts'] },

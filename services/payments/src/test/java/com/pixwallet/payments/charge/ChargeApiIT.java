@@ -158,6 +158,7 @@ class ChargeApiIT extends AbstractPaymentsIT {
         assertThat(transfer.path("chargeId").asString()).isEqualTo(charge.id().toString());
         assertThat(transfer.path("payeeAccountId").asString()).isEqualTo(merchant.toString());
 
+        awaitPosted(transferId);
         publish(EventEnvelope.of("LedgerPosted", transferId.toString(),
                 Map.of("sagaId", transferId, "postingId", UUID.randomUUID())));
         await().atMost(Duration.ofSeconds(15)).until(() -> chargeStatus(charge.id()).equals("PAID"));
@@ -192,6 +193,7 @@ class ChargeApiIT extends AbstractPaymentsIT {
         assertThat(jdbc.sql("SELECT reserved_cents FROM night_limit_usage WHERE account_id = ?").param(payer)
                 .query(Long.class).single()).isEqualTo(30_000);
 
+        awaitPosted(transferId);
         publish(EventEnvelope.of("LedgerRejected", transferId.toString(),
                 Map.of("sagaId", transferId, "reason", "INSUFFICIENT_FUNDS")));
         await().atMost(Duration.ofSeconds(15)).until(() -> chargeStatus(charge.id()).equals("PENDING"));

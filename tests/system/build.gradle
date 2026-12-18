@@ -6,13 +6,17 @@ plugins {
 java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
 
 dependencyManagement {
-    imports { mavenBom org.springframework.boot.gradle.plugin.SpringBootPlugin.BOM_COORDINATES }
+    imports {
+        mavenBom org.springframework.boot.gradle.plugin.SpringBootPlugin.BOM_COORDINATES
+        mavenBom 'software.amazon.awssdk:bom:2.61.3' // notifications' SQS client
+    }
 }
 
 dependencies {
     testImplementation project(':services:accounts')
     testImplementation project(':services:payments')
     testImplementation project(':services:ledger')
+    testImplementation project(':services:notifications')
     testImplementation project(':libs:messaging')
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
     testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
