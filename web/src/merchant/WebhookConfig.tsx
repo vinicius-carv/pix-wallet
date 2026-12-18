@@ -12,6 +12,7 @@ export function WebhookConfig({ merchantAccountId, onChanged }: { merchantAccoun
     let stopped = false
     setSecret(null)
     setError(null)
+    setUrl('')
     getWebhook(merchantAccountId).then((w) => { if (!stopped) setUrl(w.url) }).catch((err) => { if (!stopped && !(err instanceof ApiError && err.status === 404)) setError(err) }) // 404 = not configured
     return () => { stopped = true }
   }, [merchantAccountId])

@@ -41,4 +41,12 @@ describe('WebhookConfig', () => {
     render(<WebhookConfig merchantAccountId="m" />)
     expect(await screen.findByText('Accounts unavailable')).toBeInTheDocument()
   })
+
+  it('does not keep merchant A url when switching to merchant B with no webhook', async () => {
+    mockFetch((u) => (u.includes('/merchants/a/') ? json(200, { url: 'https://a.test/h', updatedAt: 't' }) : json(404, { code: 'WEBHOOK_NOT_CONFIGURED', message: 'x' })))
+    const { rerender } = render(<WebhookConfig merchantAccountId="a" />)
+    expect(await screen.findByDisplayValue('https://a.test/h')).toBeInTheDocument()
+    rerender(<WebhookConfig merchantAccountId="b" />)
+    await vi.waitFor(() => expect(screen.getByLabelText('URL do webhook')).toHaveValue(''))
+  })
 })
